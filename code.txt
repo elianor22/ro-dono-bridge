@@ -1,0 +1,62 @@
+Buatkan boilerplate project "ro-dono-bridge": sebuah modular webhook bridge berbasis Node.js (Express) + dashboard web (Vite + React) TANPA monorepo, yang menghubungkan berbagai platform donasi (Saweria, Trakteer, SociaBuzz, dll.) ke Roblox secara real-time.
+
+Fokus utama arsitektur ini adalah KEAMANAN TINGGI, ANTI-ABUSE/SPAM, dan MODULARITAS agar aman dijalankan sebagai backend publik.
+
+### 1. Struktur Folder (Tanpa Monorepo)
+ro-dono-bridge/
+├── package.json              # Root backend Express + script build web
+├── .env.example              # Template semua variabel rahasia
+├── LICENSE                   # Placeholder MIT
+├── src/
+│   ├── index.js              # Entry point Express (API + serve static web/dist)
+│   ├── config/env.js         # Validasi environment variable saat startup (Zod)
+│   ├── middlewares/
+│   │   ├── security.js       # Helmet, CORS ketat, Trust Proxy, Body size limit
+│   │   ├── rateLimit.js      # Rate limiting berbeda per endpoint
+│   │   └── auth.js           # Verifikasi API Key/Bearer Token untuk Roblox & Dashboard
+│   ├── providers/            # Pola Adapter modular (1 file per platform)
+│   │   ├── base.js           # Interface standar payload donasi
+│   │   └── saweria.js        # Implementasi verifikasi & parsing webhook Saweria
+│   ├── services/
+│   │   ├── idempotency.js    # Anti-duplikat / anti-replay transaksi (LRU/TTL Map)
+│   │   ├── queue.js          # Penyimpanan antrean donasi aman dengan batas memori
+│   │   └── sanitizer.js      # Sanitasi pesan donasi (anti XSS, control chars, length cap)
+│   └── routes/
+│       ├── webhook.js        # POST /api/webhook/:provider
+│       ├── roblox.js         # GET /api/roblox/poll & POST /api/roblox/ack
+│       └── admin.js          # Endpoint monitoring status/log untuk dashboard React
+└── web/                      # Project Vite + React terpisah (hasil build ke web/dist)
+
+### 2. Standar Keamanan Wajib (Anti-Abuse & Anti-AI Attack)
+Implementasikan seluruh kontrol berikut di sisi backend:
+
+1. **Verifikasi Signature Kriptografi & Timing-Safe:**
+   - Pada webhook endpoint, gunakan `express.json({ verify })` untuk menyimpan `rawBody`.
+   - Wajib verifikasi signature/secret dari provider menggunakan `crypto.timingSafeEqual` agar tahan terhadap *timing attack* dan *webhook spoofing*. Tolak request jika signature tidak cocok (HTTP 401/403).
+2. **Validasi Schema Ketat (Zod) & Input Sanitization:**
+   - Validasi seluruh `req.body` dan `process.env` menggunakan `zod` (tipe data, batas panjang string, nilai angka positif & wajar).
+   - Tolak field tak dikenal (`.strict()`) atau strip field berbahaya.
+   - Sanitasi nama donatur dan pesan donasi: hapus karakter kontrol/invisible unicode, strip tag HTML/script (cegah XSS di dashboard React), dan batasi panjang karakter (mis. nama max 50, pesan max 200).
+3. **Anti-Replay & Idempotency:**
+   - Setiap transaksi wajib memiliki `transaction_id` unik yang dicatat di store dengan TTL (mis. 24 jam) untuk mencegah *double processing* atau pengiriman ulang payload lama.
+   - Gunakan batas ukuran maksimum pada *in-memory cache/queue* (mis. max 1.000–5.000 item) agar penyerang tidak bisa menyebabkan *memory leak* / OOM crash.
+4. **Rate Limiting Bertingkat (`express-rate-limit`):**
+   - Aktifkan `app.set('trust proxy', 1)` agar deteksi IP asli bekerja di balik reverse proxy (Nginx/Cloudflare/Render/VPS).
+   - Pasang limit terpisah: ketat untuk webhook publik, sedang untuk polling Roblox, dan sangat ketat untuk endpoint admin/login.
+5. **Autentikasi Terisolasi (Fail-Closed):**
+   - Endpoint `/api/roblox/*` dan `/api/admin/*` wajib dilindungi dengan secret token (minimal 32 byte random) yang dibandingkan menggunakan `crypto.timingSafeEqual`.
+   - Jangan pernah menggunakan *default secret* di kode produksi; jika env secret kosong atau terlalu pendek saat startup, hentikan server (`process.exit(1)`).
+6. **Hardening HTTP & Error Handling:**
+   - Pasang `helmet` dengan konfigurasi aman.
+   - Batasi ukuran JSON body (`express.json({ limit: '64kb' })`).
+   - Matikan `x-powered-by`.
+   - Buat global error handler yang TIDAK membocorkan stack trace, struktur file, atau isi payload ke client (log detail hanya di console server).
+7. **Routing SPA Aman:**
+   - Pastikan semua route `/api/*` didefinisikan lebih dulu sebelum `express.static(web/dist)` dan fallback `index.html`.
+   - Gunakan `path.resolve` dengan aman untuk mencegah *path traversal*.
+
+### 3. Output yang Diminta
+- Berikan `package.json` root dengan dependensi minimal dan modern (`express`, `helmet`, `express-rate-limit`, `zod`, `dotenv`).
+- Berikan `.env.example` lengkap dengan komentar cara generate secret yang aman (`node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`).
+- Tulis implementasi lengkap untuk seluruh file di dalam `src/`.
+- Jelaskan secara singkat bagaimana menambahkan provider baru (misalnya Trakteer atau SociaBuzz) ke folder `src/providers/`.

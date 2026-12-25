@@ -1,0 +1,389 @@
+import crypto from 'node:crypto';
+import { DuplicateDonationError, QueueFullError } from '../utils/errors.js';
+
+function isUniqueConstraintError(err) {
+  return err?.code === '23505' || err?.code === 'ER_DUP_ENTRY' || err?.errno === 1062;
+}
+
+/**
+ * Database-backed donation queue supporting PostgreSQL (Supabase) and MySQL 8+ via Knex.
+ *
+ * Concurrency & Security Guarantees:
+ * - Atomic idempotency claim + queue insert inside a single DB transaction (zero TOCTOU race).
+ * - `FOR UPDATE SKIP LOCKED` on `poll()` so concurrent Roblox servers never block or double-deliver.
+ * - Deterministic sorted `FOR UPDATE` locking on `ack()` to prevent deadlocks and poll/ack races.
+ * - Unauthenticated/pre-auth rejections NEVER write to DB (bounded in-memory ring buffer only).
+ */
+export class DbDonationQueue {
+  #db;
+  #maxQueueSize;
+  #leaseMs;
+  #retentionMs;
+  #idempotencyTtlMs;
+  #maxMemoryAlerts;
+  #startedAt = Date.now();
+  #preAuthAlerts = [];
+  #preAuthRejectedCount = 0;
+
+  /**
+   * Indicates enqueue() performs atomic idempotency claim + insert inside one transaction.
+   */
+  handlesIdempotencyAtomically = true;
+
+  /**
+   * @param {import('knex').Knex} db
+   * @param {{
+   *   maxQueueSize?: number,
+   *   leaseMs?: number,
+   *   retentionDays?: number,
+   *   idempotencyTtlMs?: number,
+   *   maxMemoryAlerts?: number
+   * }} [options]
+   */
+  constructor(
+    db,
+    {
+      maxQueueSize = 2000,
+      leaseMs = 30_000,
+      retentionDays = 30,
+      idempotencyTtlMs = 86_400_000,
+      maxMemoryAlerts = 200,
+    } = {}
+  ) {
+    this.#db = db;
+    this.#maxQueueSize = maxQueueSize;
+    this.#leaseMs = leaseMs;
+    this.#retentionMs = retentionDays * 86_400_000;
+    this.#idempotencyTtlMs = idempotencyTtlMs;
+    this.#maxMemoryAlerts = maxMemoryAlerts;
+  }
+
+  #pushPreAuthAlert(provider, status, detail) {
+    const now = Date.now();
+    this.#preAuthAlerts.unshift({
+      kind: 'security',
+      id: `memsec:${now}:${crypto.randomBytes(4).toString('hex')}`,
+      provider: String(provider || 'unknown').slice(0, 32),
+      status,
+      detail: String(detail).slice(0, 200),
+      timestamp: new Date(now).toISOString(),
+      updatedAt: new Date(now).toISOString(),
+    });
+    if (this.#preAuthAlerts.length > this.#maxMemoryAlerts) {
+      this.#preAuthAlerts.length = this.#maxMemoryAlerts;
+    }
+  }
+
+  async #insertAuthenticatedSecurityLog(provider, status, detail) {
+    try {
+      const now = Date.now();
+      await this.#db('security_logs').insert({
+        id: `sec:${now}:${crypto.randomBytes(4).toString('hex')}`,
+        kind: 'security',
+        provider: String(provider || 'unknown').slice(0, 32),
+        status: String(status).slice(0, 32),
+        detail: String(detail).slice(0, 200),
+        created_at: new Date(now).toISOString(),
+        created_at_ms: now,
+      });
+    } catch (err) {
+      console.error('[DB Security Log Error]', err?.message || err);
+    }
+  }
+
+  /**
+   * Atomically claims the idempotency key and enqueues the donation in a single transaction.
+   * Rolls back completely if the queue is full so transient 503s remain retryable.
+   *
+   * @param {import('../providers/base.js').NormalizedDonation} donation
+   * @param {number} [now]
+   */
+  async enqueue(donation, now = Date.now()) {
+    try {
+      await this.#db.transaction(async (trx) => {
+        // 1. Atomic idempotency claim (prevents TOCTOU race across replicas)
+        const existingKey = await trx('idempotency_keys')
+          .select('expires_at')
+          .where({ id: donation.id })
+          .forUpdate()
+          .first();
+
+        if (existingKey && Number(existingKey.expires_at) > now) {
+          throw new DuplicateDonationError(donation.id);
+        }
+
+        const expiresAt = now + this.#idempotencyTtlMs;
+        if (existingKey) {
+          await trx('idempotency_keys').where({ id: donation.id }).update({
+            expires_at: expiresAt,
+            created_at: now,
+          });
+        } else {
+          await trx('idempotency_keys').insert({
+            id: donation.id,
+            provider: donation.provider,
+            expires_at: expiresAt,
+            created_at: now,
+          });
+        }
+
+        // 2. Enforce queue capacity before inserting donation
+        const countRow = await trx('donations')
+          .whereIn('status', ['queued', 'in_flight'])
+          .count('* as total')
+          .first();
+
+        if (Number(countRow?.total || 0) >= this.#maxQueueSize) {
+          throw new QueueFullError();
+        }
+
+        // 3. Insert donation (also guarded by PK + UNIQUE (provider, transaction_id))
+        await trx('donations').insert({
+          id: donation.id,
+          provider: donation.provider,
+          transaction_id: donation.transactionId,
+          donor_name: donation.donorName,
+          amount: donation.amount,
+          currency: donation.currency,
+          message: donation.message,
+          status: 'queued',
+          leased_until: 0,
+          created_at: donation.createdAt,
+          received_at: donation.receivedAt,
+          updated_at: donation.receivedAt,
+        });
+      });
+    } catch (err) {
+      if (err instanceof QueueFullError) {
+        await this.#insertAuthenticatedSecurityLog(
+          donation.provider,
+          'rejected_queue_full',
+          'Queue capacity reached'
+        );
+        throw err;
+      }
+      if (err instanceof DuplicateDonationError || isUniqueConstraintError(err)) {
+        throw new DuplicateDonationError(donation.id);
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Atomically leases up to `limit` pending or lease-expired donations for Roblox.
+   * Uses `FOR UPDATE SKIP LOCKED` so concurrent game servers never block or double-deliver.
+   *
+   * @param {number} [limit]
+   * @param {number} [now]
+   */
+  async poll(limit = 10, now = Date.now()) {
+    const leasedUntil = now + this.#leaseMs;
+    const nowIso = new Date(now).toISOString();
+
+    return this.#db.transaction(async (trx) => {
+      const rows = await trx('donations')
+        .select(
+          'id',
+          'provider',
+          'transaction_id',
+          'donor_name',
+          'amount',
+          'currency',
+          'message',
+          'created_at',
+          'received_at'
+        )
+        .whereIn('status', ['queued', 'in_flight'])
+        .andWhere('leased_until', '<=', now)
+        .orderBy('received_at', 'asc')
+        .limit(limit)
+        .forUpdate()
+        .skipLocked();
+
+      if (rows.length === 0) {
+        return [];
+      }
+
+      const ids = rows.map((row) => row.id);
+      await trx('donations').whereIn('id', ids).update({
+        status: 'in_flight',
+        leased_until: leasedUntil,
+        updated_at: nowIso,
+      });
+
+      return rows.map((row) => ({
+        id: row.id,
+        provider: row.provider,
+        transactionId: row.transaction_id,
+        donorName: row.donor_name,
+        amount: Number(row.amount),
+        currency: row.currency,
+        message: row.message,
+        createdAt: row.created_at,
+        receivedAt: row.received_at,
+      }));
+    });
+  }
+
+  /**
+   * Acknowledges donations processed by Roblox with deterministic row lock ordering
+   * to prevent deadlocks and poll/ack races.
+   *
+   * @param {string[]} ids
+   */
+  async ack(ids) {
+    const uniqueSortedIds = Array.from(new Set(ids)).sort();
+    const nowIso = new Date().toISOString();
+
+    return this.#db.transaction(async (trx) => {
+      const existing = await trx('donations')
+        .select('id')
+        .whereIn('id', uniqueSortedIds)
+        .andWhereNot('status', 'acknowledged')
+        .orderBy('id', 'asc')
+        .forUpdate();
+
+      const foundSet = new Set(existing.map((row) => row.id));
+      const foundIds = Array.from(foundSet);
+      const notFound = uniqueSortedIds.filter((id) => !foundSet.has(id));
+
+      if (foundIds.length > 0) {
+        await trx('donations').whereIn('id', foundIds).update({
+          status: 'acknowledged',
+          leased_until: 0,
+          updated_at: nowIso,
+        });
+      }
+
+      return { acknowledged: foundIds.length, notFound };
+    });
+  }
+
+  /**
+   * Records a cryptographically verified duplicate/replay attempt.
+   */
+  async recordDuplicate(provider) {
+    await this.#insertAuthenticatedSecurityLog(
+      provider,
+      'duplicate_blocked',
+      'Replay or duplicate transaction blocked'
+    );
+  }
+
+  /**
+   * Records pre-auth / unauthenticated webhook rejections strictly in memory
+   * so spoofed floods can NEVER amplify writes or exhaust DB storage.
+   */
+  recordRejected(provider, detail = 'Rejected invalid webhook') {
+    this.#preAuthRejectedCount += 1;
+    this.#pushPreAuthAlert(provider, 'rejected', detail);
+  }
+
+  async cleanupExpired(now = Date.now()) {
+    const cutoffMs = now - this.#retentionMs;
+    const cutoffIso = new Date(cutoffMs).toISOString();
+
+    await this.#db('donations')
+      .where({ status: 'acknowledged' })
+      .andWhere('received_at', '<', cutoffIso)
+      .del();
+
+    await this.#db('security_logs').where('created_at_ms', '<', cutoffMs).del();
+  }
+
+  async getStatus(now = Date.now()) {
+    const [pendingRow, inFlightRow, ackRow, dupRow, rejRow] = await Promise.all([
+      this.#db('donations')
+        .whereIn('status', ['queued', 'in_flight'])
+        .andWhere('leased_until', '<=', now)
+        .count('* as total')
+        .first(),
+      this.#db('donations')
+        .where({ status: 'in_flight' })
+        .andWhere('leased_until', '>', now)
+        .count('* as total')
+        .first(),
+      this.#db('donations').where({ status: 'acknowledged' }).count('* as total').first(),
+      this.#db('security_logs').where({ status: 'duplicate_blocked' }).count('* as total').first(),
+      this.#db('security_logs')
+        .whereIn('status', ['rejected', 'rejected_queue_full'])
+        .count('* as total')
+        .first(),
+    ]);
+
+    const pending = Number(pendingRow?.total || 0);
+    const inFlight = Number(inFlightRow?.total || 0);
+    const totalAcknowledged = Number(ackRow?.total || 0);
+
+    return {
+      startedAt: new Date(this.#startedAt).toISOString(),
+      uptimeSeconds: Math.floor((now - this.#startedAt) / 1000),
+      queue: {
+        total: pending + inFlight,
+        pending,
+        inFlight,
+        maxQueueSize: this.#maxQueueSize,
+        leaseMs: this.#leaseMs,
+      },
+      counters: {
+        totalReceived: pending + inFlight + totalAcknowledged,
+        totalAcknowledged,
+        totalDuplicates: Number(dupRow?.total || 0),
+        totalRejected: Number(rejRow?.total || 0) + this.#preAuthRejectedCount,
+      },
+    };
+  }
+
+  async getLogs(limit = 50) {
+    const [donations, securityEvents] = await Promise.all([
+      this.#db('donations')
+        .select(
+          'id',
+          'provider',
+          'donor_name',
+          'amount',
+          'currency',
+          'message',
+          'status',
+          'received_at',
+          'updated_at'
+        )
+        .orderBy('updated_at', 'desc')
+        .limit(limit),
+      this.#db('security_logs')
+        .select('id', 'kind', 'provider', 'status', 'detail', 'created_at')
+        .orderBy('created_at_ms', 'desc')
+        .limit(limit),
+    ]);
+
+    const merged = [
+      ...donations.map((row) => ({
+        kind: 'donation',
+        id: row.id,
+        provider: row.provider,
+        donorName: row.donor_name,
+        amount: Number(row.amount),
+        currency: row.currency,
+        message: row.message,
+        status: row.status,
+        timestamp: row.received_at,
+        updatedAt: row.updated_at,
+      })),
+      ...securityEvents.map((row) => ({
+        kind: 'security',
+        id: row.id,
+        provider: row.provider,
+        status: row.status,
+        detail: row.detail,
+        timestamp: row.created_at,
+        updatedAt: row.created_at,
+      })),
+      ...this.#preAuthAlerts.slice(0, limit),
+    ];
+
+    merged.sort(
+      (a, b) => Date.parse(b.updatedAt || b.timestamp) - Date.parse(a.updatedAt || a.timestamp)
+    );
+    return merged.slice(0, limit);
+  }
+}
