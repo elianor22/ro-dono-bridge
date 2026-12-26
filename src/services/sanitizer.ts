@@ -8,7 +8,7 @@ const MULTI_WHITESPACE_RE = /\s+/g;
  * Normalizes and sanitizes untrusted user text for safe display in both
  * React dashboards and Roblox RichText/TextLabel UIs.
  */
-export function sanitizeText(
+function sanitizeText(
   value: unknown,
   { maxLength, fallback = '' }: { maxLength: number; fallback?: string }
 ): string {

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ConnectionOptions } from 'node:tls';
 import knex, { type Knex } from 'knex';
-import type { AppEnv, DbEnv } from '../config/env.js';
+import { type AppEnv, type DbEnv, isSupabaseDatabase } from '../config/env.js';
 import { StableNameMigrationSource } from './migrationSource.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -13,6 +13,8 @@ const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
 
 export const MIGRATIONS_DIR = path.resolve(__dirname, 'migrations');
 export const SEEDS_DIR = path.resolve(__dirname, 'seeds');
+/** Supabase signs its database certificates with its own CA, which Node does not know. */
+const SUPABASE_CA_PATH = path.resolve(__dirname, '..', '..', 'certs', 'supabase-ca.crt');
 
 function buildSslConfig(
   env: AppEnv | DbEnv,
@@ -39,13 +41,12 @@ function buildSslConfig(
     rejectUnauthorized: env.DB_SSL_REJECT_UNAUTHORIZED,
   };
 
-  if (env.DB_SSL_CA) {
-    if (env.DB_SSL_CA.includes('-----BEGIN')) {
-      sslConfig.ca = env.DB_SSL_CA;
-    } else {
-      const resolvedCaPath = path.resolve(env.DB_SSL_CA);
-      sslConfig.ca = fs.readFileSync(resolvedCaPath, 'utf8');
-    }
+  if (env.DB_SSL_CA.includes('-----BEGIN')) {
+    sslConfig.ca = env.DB_SSL_CA;
+  } else if (env.DB_SSL_CA) {
+    sslConfig.ca = fs.readFileSync(path.resolve(env.DB_SSL_CA), 'utf8');
+  } else if (isSupabaseDatabase(env.DATABASE_URL)) {
+    sslConfig.ca = fs.readFileSync(SUPABASE_CA_PATH, 'utf8');
   }
 
   return sslConfig;
@@ -77,6 +78,8 @@ export function buildKnexConfig(env: AppEnv | DbEnv) {
   return {
     client,
     connection,
+    // Keep bound values, such as webhook secrets, out of error messages and logs.
+    compileSqlOnError: false,
     pool: {
       min: 0,
       max: env.DB_POOL_MAX,

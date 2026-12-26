@@ -17,7 +17,7 @@ function sha256Buffer(value: string): Buffer {
  * Compares two secrets in constant time using SHA-256 digests so differing
  * token lengths cannot throw or leak length via timing side-channels.
  */
-export function timingSafeEqualSecret(provided: string, expected: string): boolean {
+function timingSafeEqualSecret(provided: string, expected: string): boolean {
   if (typeof provided !== 'string' || typeof expected !== 'string') {
     return false;
   }

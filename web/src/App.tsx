@@ -7,9 +7,19 @@ import {
   useRef,
   useState,
 } from 'react';
+import ProviderSettings from './ProviderSettings';
+import RobloxScripts from './RobloxScripts';
+import RobloxTest from './RobloxTest';
+import { supabase } from './supabase';
 
 type LogKind = 'donation' | 'security';
 type LogFilter = 'all' | LogKind;
+
+// The page lives in the URL hash, so reload and the back button keep working without a router.
+const PAGES = [
+  { hash: '', label: 'Dashboard' },
+  { hash: '#integration', label: 'Integration' },
+];
 
 interface LogEntry {
   kind: LogKind;
@@ -55,24 +65,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object';
 }
 
-const SESSION_KEY = 'ro_dono_admin_key';
 const POLL_INTERVAL_MS = 10_000;
-const API_KEY_RE = /^[\x21-\x7E]{32,512}$/;
-
-function isValidApiKey(value: unknown): value is string {
-  return typeof value === 'string' && API_KEY_RE.test(value);
-}
-
-function readStoredToken(): string {
-  try {
-    const raw = sessionStorage.getItem(SESSION_KEY) || '';
-    if (isValidApiKey(raw)) return raw;
-    if (raw) sessionStorage.removeItem(SESSION_KEY);
-    return '';
-  } catch {
-    return '';
-  }
-}
+// The most events the API returns at once.
+const MAX_EVENTS = 200;
+const PAGE_SIZES = [10, 25, 50, 100];
 
 function parseOverviewPayload(raw: unknown): Overview | null {
   if (!isRecord(raw) || Array.isArray(raw)) {
@@ -85,7 +81,7 @@ function parseOverviewPayload(raw: unknown): Overview | null {
   const safeLogs = rawLogs
     .filter(isRecord)
     .filter((item) => typeof item.id === 'string')
-    .slice(0, 200)
+    .slice(0, MAX_EVENTS)
     .map((item): LogEntry => ({
       kind: item.kind === 'donation' ? 'donation' : 'security',
       id: String(item.id).slice(0, 160),
@@ -152,6 +148,7 @@ const STATUS_META: Record<string, { label: string; dot: string; text: string }> 
   in_flight: { label: 'In-flight', dot: 'bg-blue-600', text: 'text-blue-800' },
   acknowledged: { label: 'Delivered', dot: 'bg-emerald-600', text: 'text-emerald-800' },
   duplicate_blocked: { label: 'Duplicate', dot: 'bg-neutral-500', text: 'text-neutral-700' },
+  test_received: { label: 'Test OK', dot: 'bg-emerald-600', text: 'text-emerald-800' },
   rejected: { label: 'Rejected', dot: 'bg-red-600', text: 'text-red-700' },
   rejected_queue_full: { label: 'Queue full', dot: 'bg-red-600', text: 'text-red-700' },
 };
@@ -208,14 +205,19 @@ function SystemRow({ label, value, mono = false }: SystemRowProps) {
 }
 
 export default function App() {
-  const [token, setToken] = useState(readStoredToken);
-  const [tokenInput, setTokenInput] = useState('');
-  const [showKey, setShowKey] = useState(false);
+  // undefined until the stored session has been checked, null when signed out.
+  const [userEmail, setUserEmail] = useState<string | null | undefined>(undefined);
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [signingIn, setSigningIn] = useState(false);
 
+  const [hash, setHash] = useState(window.location.hash);
   const [status, setStatus] = useState<OverviewStatus | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [filter, setFilter] = useState<LogFilter>('all');
   const [query, setQuery] = useState('');
+  const [pageSize, setPageSize] = useState(10);
+  const [pageIndex, setPageIndex] = useState(0);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -224,23 +226,31 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
   const requestSeqRef = useRef(0);
 
-  const handleLogout = useCallback(() => {
+  useEffect(() => {
+    const { data } = supabase.auth.onAuthStateChange((_event, session) => {
+      setUserEmail(session ? (session.user.email ?? session.user.id) : null);
+    });
+    return () => data.subscription.unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    const syncHash = () => setHash(window.location.hash);
+    window.addEventListener('hashchange', syncHash);
+    return () => window.removeEventListener('hashchange', syncHash);
+  }, []);
+
+  const endSession = useCallback((message = '') => {
     requestSeqRef.current += 1;
-    if (abortRef.current) {
-      abortRef.current.abort();
-      abortRef.current = null;
-    }
-    sessionStorage.removeItem(SESSION_KEY);
-    setToken('');
+    abortRef.current?.abort();
+    abortRef.current = null;
     setStatus(null);
     setLogs([]);
     setLoading(false);
-    setError('');
+    setError(message);
+    void supabase.auth.signOut({ scope: 'local' });
   }, []);
 
-  const fetchDashboard = useCallback(async (activeToken: string) => {
-    if (!activeToken) return;
-
+  const fetchDashboard = useCallback(async () => {
     // Cancel any prior in-flight request to prevent out-of-order response races.
     if (abortRef.current) {
       abortRef.current.abort();
@@ -253,19 +263,28 @@ export default function App() {
     setError('');
 
     try {
-      const res = await fetch('/api/admin/overview?limit=100', {
-        headers: { Authorization: `Bearer ${activeToken}` },
+      // Refreshes the access token first if it has expired.
+      const { data: auth } = await supabase.auth.getSession();
+      if (seq !== requestSeqRef.current) return;
+      if (!auth.session) {
+        endSession('Session expired. Sign in again.');
+        return;
+      }
+
+      const res = await fetch(`/api/admin/overview?limit=${MAX_EVENTS}`, {
+        headers: { Authorization: `Bearer ${auth.session.access_token}` },
         signal: controller.signal,
       });
 
       if (seq !== requestSeqRef.current) return;
 
       if (res.status === 401) {
-        sessionStorage.removeItem(SESSION_KEY);
-        setToken('');
-        setStatus(null);
-        setLogs([]);
-        setError('Admin API key rejected.');
+        endSession('Session expired. Sign in again.');
+        return;
+      }
+
+      if (res.status === 403) {
+        endSession('This account does not have admin access.');
         return;
       }
 
@@ -301,26 +320,26 @@ export default function App() {
         setLoading(false);
       }
     }
-  }, []);
+  }, [endSession]);
 
   useEffect(() => {
-    if (!token) return undefined;
-    fetchDashboard(token);
+    if (!userEmail) return undefined;
+    fetchDashboard();
     return () => {
       if (abortRef.current) {
         abortRef.current.abort();
         abortRef.current = null;
       }
     };
-  }, [token, fetchDashboard]);
+  }, [userEmail, fetchDashboard]);
 
   useEffect(() => {
-    if (!token || !autoRefresh) return undefined;
+    if (!userEmail || !autoRefresh) return undefined;
     const timer = setInterval(() => {
-      fetchDashboard(token);
+      fetchDashboard();
     }, POLL_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [token, autoRefresh, fetchDashboard]);
+  }, [userEmail, autoRefresh, fetchDashboard]);
 
   const counts = useMemo(() => {
     let donations = 0;
@@ -352,20 +371,32 @@ export default function App() {
     });
   }, [logs, filter, query]);
 
-  const handleConnect = (e: FormEvent<HTMLFormElement>) => {
+  const pageCount = Math.max(1, Math.ceil(filteredLogs.length / pageSize));
+  // A refresh can return fewer events than before, so stay within the last page.
+  const currentPage = Math.min(pageIndex, pageCount - 1);
+  const pageStart = currentPage * pageSize;
+  const pageLogs = filteredLogs.slice(pageStart, pageStart + pageSize);
+
+  const handleSignIn = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    const cleaned = tokenInput.trim();
-    if (!isValidApiKey(cleaned)) {
-      setError('Key must be 32–512 printable ASCII characters with no spaces.');
-      return;
+    setSigningIn(true);
+    setError('');
+    const { error: signInError } = await supabase.auth.signInWithPassword({
+      email: email.trim(),
+      password,
+    });
+    setSigningIn(false);
+    setPassword('');
+    if (signInError) {
+      setError(signInError.message);
     }
-    sessionStorage.setItem(SESSION_KEY, cleaned);
-    setToken(cleaned);
-    setTokenInput('');
-    setShowKey(false);
   };
 
-  if (!token) {
+  if (userEmail === undefined) {
+    return null;
+  }
+
+  if (!userEmail) {
     return (
       <main className="min-h-screen px-4 pt-16 pb-10 sm:pt-28">
         <div className="mx-auto w-full max-w-sm">
@@ -374,35 +405,37 @@ export default function App() {
               ro-dono-bridge
             </h1>
             <p className="mt-1 text-xs text-[#6E6D68]">
-              Enter your admin key to view queue state and event logs.
+              Sign in with an admin account to view queue state and event logs.
             </p>
           </div>
 
-          <form onSubmit={handleConnect} className="mt-6 space-y-4">
+          <form onSubmit={handleSignIn} className="mt-6 space-y-4">
             <div>
-              <div className="flex items-center justify-between">
-                <label htmlFor="admin-key" className="text-xs font-medium text-[#141413]">
-                  ADMIN_API_KEY
-                </label>
-                <button
-                  type="button"
-                  onClick={() => setShowKey((prev) => !prev)}
-                  className="cursor-pointer text-xs text-[#6E6D68] underline-offset-2 hover:text-[#141413] hover:underline"
-                >
-                  {showKey ? 'Hide' : 'Show'}
-                </button>
-              </div>
+              <label htmlFor="email" className="text-xs font-medium text-[#141413]">
+                Email
+              </label>
               <input
-                id="admin-key"
-                type={showKey ? 'text' : 'password'}
-                autoComplete="off"
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck="false"
-                value={tokenInput}
-                onChange={(e) => setTokenInput(e.target.value)}
-                placeholder="Paste 64-char hex secret"
-                className="mt-1.5 min-h-11 w-full rounded-md border border-[#D4D2CC] bg-white px-3 font-mono text-sm text-[#141413] placeholder-[#9B9992] focus:border-[#141413] focus:outline-none"
+                id="email"
+                type="email"
+                autoComplete="username"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                className="mt-1.5 min-h-11 w-full rounded-md border border-[#D4D2CC] bg-white px-3 text-sm text-[#141413] focus:border-[#141413] focus:outline-none"
+              />
+            </div>
+            <div>
+              <label htmlFor="password" className="text-xs font-medium text-[#141413]">
+                Password
+              </label>
+              <input
+                id="password"
+                type="password"
+                autoComplete="current-password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="mt-1.5 min-h-11 w-full rounded-md border border-[#D4D2CC] bg-white px-3 text-sm text-[#141413] focus:border-[#141413] focus:outline-none"
               />
             </div>
 
@@ -414,19 +447,22 @@ export default function App() {
 
             <button
               type="submit"
-              className="min-h-11 w-full cursor-pointer rounded-md bg-[#141413] px-4 text-sm font-medium text-[#F6F5F2] transition-colors hover:bg-[#2B2B28] active:bg-black"
+              disabled={signingIn}
+              className="min-h-11 w-full cursor-pointer rounded-md bg-[#141413] px-4 text-sm font-medium text-[#F6F5F2] transition-colors hover:bg-[#2B2B28] active:bg-black disabled:opacity-50"
             >
-              Sign in
+              {signingIn ? 'Signing in...' : 'Sign in'}
             </button>
 
             <p className="text-[11px] leading-relaxed text-[#6E6D68]">
-              Kept in browser sessionStorage only. Cleared when this tab closes or on sign out.
+              Session is kept in this tab only. It ends when the tab closes or on sign out.
             </p>
           </form>
         </div>
       </main>
     );
   }
+
+  const activeHash = PAGES.find((item) => item.hash === hash)?.hash ?? '';
 
   const storageLabel =
     status?.storage?.mode === 'database'
@@ -479,7 +515,7 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => fetchDashboard(token)}
+              onClick={() => fetchDashboard()}
               disabled={loading}
               className="min-h-9 cursor-pointer rounded-md border border-[#D4D2CC] bg-white px-2.5 text-xs font-medium text-[#141413] transition-colors hover:bg-[#EFECE6] disabled:opacity-50"
             >
@@ -487,13 +523,30 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={handleLogout}
+              onClick={() => endSession()}
               className="min-h-9 cursor-pointer rounded-md border border-transparent px-2 text-xs font-medium text-[#6E6D68] transition-colors hover:text-red-700"
             >
               Exit
             </button>
           </div>
         </div>
+
+        <nav aria-label="Pages" className="mx-auto flex max-w-5xl gap-5 px-4 sm:px-6">
+          {PAGES.map((item) => (
+            <a
+              key={item.label}
+              href={item.hash || '#'}
+              aria-current={item.hash === activeHash ? 'page' : undefined}
+              className={`-mb-px flex min-h-10 items-center border-b-2 text-xs font-medium transition-colors ${
+                item.hash === activeHash
+                  ? 'border-[#141413] text-[#141413]'
+                  : 'border-transparent text-[#6E6D68] hover:text-[#141413]'
+              }`}
+            >
+              {item.label}
+            </a>
+          ))}
+        </nav>
       </header>
 
       <main className="mx-auto max-w-5xl space-y-5 px-4 pt-4 sm:px-6 sm:pt-6">
@@ -506,205 +559,265 @@ export default function App() {
           </div>
         ) : null}
 
-        {/* Hairline KPI Grid: 2x2 on phones, 4-col on tablet/desktop */}
-        <section aria-label="Queue metrics" className="overflow-hidden rounded-lg border border-[#E4E2DC] bg-white">
-          <dl className="grid grid-cols-2 divide-x divide-y divide-[#E4E2DC] md:grid-cols-4 md:divide-y-0">
-            <MetricCell
-              label="Pending"
-              value={status?.queue?.pending ?? '-'}
-              sub={
-                status?.queue
-                  ? `${status.queue.total} / ${status.queue.maxQueueSize} cap`
-                  : undefined
-              }
-            />
-            <MetricCell
-              label="In-flight"
-              value={status?.queue?.inFlight ?? '-'}
-              sub={status?.queue ? `${Math.round(status.queue.leaseMs / 1000)}s lease` : undefined}
-            />
-            <MetricCell
-              label="Delivered"
-              value={status?.counters?.totalAcknowledged ?? '-'}
-              sub={status?.counters ? `${status.counters.totalReceived} received` : undefined}
-            />
-            <MetricCell
-              label="Blocked"
-              value={blockedTotal}
-              sub={
-                status?.counters
-                  ? `${status.counters.totalDuplicates} dup · ${status.counters.totalRejected} rej`
-                  : undefined
-              }
-            />
-          </dl>
-        </section>
-
-        {/* Responsive workspace: Activity first on mobile, side-by-side with System rail on desktop */}
-        <div className="grid gap-5 lg:grid-cols-[1fr_260px] lg:items-start">
-          {/* Activity Stream */}
-          <section className="overflow-hidden rounded-lg border border-[#E4E2DC] bg-white">
-            {/* Filter & Search Bar */}
-            <div className="space-y-2.5 border-b border-[#E4E2DC] p-3 sm:flex sm:items-center sm:justify-between sm:space-y-0 sm:px-4">
-              <div className="grid grid-cols-3 gap-1 rounded-md bg-[#F2F0EB] p-1 sm:inline-grid">
-                {([
-                  { id: 'all', label: 'All', count: counts.all },
-                  { id: 'donation', label: 'Donations', count: counts.donation },
-                  { id: 'security', label: 'Security', count: counts.security },
-                ] satisfies { id: LogFilter; label: string; count: number }[]).map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setFilter(tab.id)}
-                    className={`min-h-8 cursor-pointer rounded px-2.5 text-xs font-medium transition-colors ${
-                      filter === tab.id
-                        ? 'bg-white text-[#141413] shadow-[0_1px_2px_rgba(0,0,0,0.06)]'
-                        : 'text-[#6E6D68] hover:text-[#141413]'
-                    }`}
-                  >
-                    {tab.label}{' '}
-                    <span className="font-mono text-[11px] opacity-70">{tab.count}</span>
-                  </button>
-                ))}
-              </div>
-
-              <input
-                type="search"
-                maxLength={100}
-                value={query}
-                onChange={(e) => setQuery(e.target.value.slice(0, 100))}
-                placeholder="Filter donor, message, id..."
-                aria-label="Filter activity"
-                className="min-h-9 w-full rounded-md border border-[#D4D2CC] bg-[#FAF9F6] px-3 text-xs text-[#141413] placeholder-[#8C8A83] focus:border-[#141413] focus:bg-white focus:outline-none sm:w-56"
-              />
+        {activeHash === '#integration' ? (
+          <div className="grid gap-5 lg:grid-cols-[1fr_280px] lg:items-start">
+            <div className="min-w-0 space-y-5">
+              <ProviderSettings />
+              <RobloxScripts />
+              <RobloxTest />
             </div>
 
-            {/* Desktop Column Header (hidden on mobile) */}
-            <div className="hidden border-b border-[#E4E2DC] bg-[#FAF9F6] px-4 py-2 text-[11px] font-medium uppercase tracking-wider text-[#6E6D68] md:grid md:grid-cols-[110px_1fr_84px_110px_76px] md:gap-3">
-              <span>Status</span>
-              <span>Event</span>
-              <span>Source</span>
-              <span className="text-right">Amount</span>
-              <span className="text-right">Time</span>
-            </div>
+            {/* Compact System Summary Rail */}
+            <aside className="rounded-lg border border-[#E4E2DC] bg-white px-4 py-3">
+              <h2 className="text-[11px] font-medium uppercase tracking-wider text-[#6E6D68]">
+                System
+              </h2>
+              <dl className="mt-2 divide-y divide-[#EFECE6]">
+                <SystemRow label="Signed in" value={userEmail} />
+                <SystemRow label="Storage" value={storageLabel} />
+                <SystemRow
+                  label="Providers"
+                  value={(status?.providers || []).join(', ') || 'None'}
+                  mono
+                />
+                <SystemRow
+                  label="Idempotency"
+                  value={
+                    status?.idempotency
+                      ? `${status.idempotency.size} / ${status.idempotency.maxSize}`
+                      : '-'
+                  }
+                  mono
+                />
+                <SystemRow
+                  label="Replay TTL"
+                  value={
+                    status?.idempotency?.ttlMs
+                      ? `${Math.round(status.idempotency.ttlMs / 3600000)}h`
+                      : '-'
+                  }
+                  mono
+                />
+                <SystemRow
+                  label="Lease window"
+                  value={status?.queue ? `${Math.round(status.queue.leaseMs / 1000)}s` : '-'}
+                  mono
+                />
+              </dl>
+            </aside>
+          </div>
+        ) : (
+          <>
+            {/* Hairline KPI Grid: 2x2 on phones, 4-col on tablet/desktop */}
+            <section aria-label="Queue metrics" className="overflow-hidden rounded-lg border border-[#E4E2DC] bg-white">
+              <dl className="grid grid-cols-2 divide-x divide-y divide-[#E4E2DC] md:grid-cols-4 md:divide-y-0">
+                <MetricCell
+                  label="Pending"
+                  value={status?.queue?.pending ?? '-'}
+                  sub={
+                    status?.queue
+                      ? `${status.queue.total} / ${status.queue.maxQueueSize} cap`
+                      : undefined
+                  }
+                />
+                <MetricCell
+                  label="In-flight"
+                  value={status?.queue?.inFlight ?? '-'}
+                  sub={status?.queue ? `${Math.round(status.queue.leaseMs / 1000)}s lease` : undefined}
+                />
+                <MetricCell
+                  label="Delivered"
+                  value={status?.counters?.totalAcknowledged ?? '-'}
+                  sub={status?.counters ? `${status.counters.totalReceived} received` : undefined}
+                />
+                <MetricCell
+                  label="Blocked"
+                  value={blockedTotal}
+                  sub={
+                    status?.counters
+                      ? `${status.counters.totalDuplicates} dup · ${status.counters.totalRejected} rej`
+                      : undefined
+                  }
+                />
+              </dl>
+            </section>
 
-            {filteredLogs.length === 0 ? (
-              <div className="px-4 py-12 text-center text-xs text-[#6E6D68]">
-                {logs.length === 0 ? 'No events recorded yet.' : 'No matching events.'}
-              </div>
-            ) : (
-              <ul className="divide-y divide-[#E4E2DC]">
-                {filteredLogs.map((entry) => {
-                  const isDonation = entry.kind === 'donation';
-                  const timestamp = entry.updatedAt || entry.timestamp;
-
-                  return (
-                    <li
-                      key={entry.id}
-                      className="px-3.5 py-3 transition-colors hover:bg-[#FAF9F6] sm:px-4"
+            {/* Activity Stream */}
+            <section className="overflow-hidden rounded-lg border border-[#E4E2DC] bg-white">
+              {/* Filter & Search Bar */}
+              <div className="space-y-2.5 border-b border-[#E4E2DC] p-3 sm:flex sm:items-center sm:justify-between sm:space-y-0 sm:px-4">
+                <div className="grid grid-cols-3 gap-1 rounded-md bg-[#F2F0EB] p-1 sm:inline-grid">
+                  {([
+                    { id: 'all', label: 'All', count: counts.all },
+                    { id: 'donation', label: 'Donations', count: counts.donation },
+                    { id: 'security', label: 'Security', count: counts.security },
+                  ] satisfies { id: LogFilter; label: string; count: number }[]).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => {
+                          setFilter(tab.id);
+                          setPageIndex(0);
+                        }}
+                      className={`min-h-8 cursor-pointer rounded px-2.5 text-xs font-medium transition-colors ${
+                        filter === tab.id
+                          ? 'bg-white text-[#141413] shadow-[0_1px_2px_rgba(0,0,0,0.06)]'
+                          : 'text-[#6E6D68] hover:text-[#141413]'
+                      }`}
                     >
-                      {/* Mobile-first stacked layout (< md) */}
-                      <div className="space-y-1.5 md:hidden">
-                        <div className="flex items-baseline justify-between gap-3">
-                          <span className="truncate text-sm font-semibold text-[#141413]">
-                            {isDonation ? entry.donorName : 'Security rule'}
-                          </span>
-                          <span className="shrink-0 font-mono text-sm font-semibold tabular-nums text-[#141413]">
-                            {isDonation ? formatAmount(entry.amount, entry.currency) : '—'}
-                          </span>
-                        </div>
+                      {tab.label}{' '}
+                      <span className="font-mono text-[11px] opacity-70">{tab.count}</span>
+                    </button>
+                  ))}
+                </div>
 
-                        <p className="break-words text-xs leading-relaxed text-[#454440]">
-                          {isDonation ? entry.message || 'No message' : entry.detail || '—'}
-                        </p>
+                <input
+                  type="search"
+                  maxLength={100}
+                  value={query}
+                  onChange={(e) => {
+                    setQuery(e.target.value.slice(0, 100));
+                    setPageIndex(0);
+                  }}
+                  placeholder="Filter donor, message, id..."
+                  aria-label="Filter activity"
+                  className="min-h-9 w-full rounded-md border border-[#D4D2CC] bg-[#FAF9F6] px-3 text-xs text-[#141413] placeholder-[#8C8A83] focus:border-[#141413] focus:bg-white focus:outline-none sm:w-56"
+                />
+              </div>
 
-                        <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-[#6E6D68]">
-                          <div className="flex items-center gap-2.5">
-                            <StatusIndicator status={entry.status} />
-                            <span className="font-mono uppercase">{entry.provider}</span>
+              {/* Desktop Column Header (hidden on mobile) */}
+              <div className="hidden border-b border-[#E4E2DC] bg-[#FAF9F6] px-4 py-2 text-[11px] font-medium uppercase tracking-wider text-[#6E6D68] md:grid md:grid-cols-[110px_1fr_84px_110px_76px] md:gap-3">
+                <span>Status</span>
+                <span>Event</span>
+                <span>Source</span>
+                <span className="text-right">Amount</span>
+                <span className="text-right">Time</span>
+              </div>
+
+              {filteredLogs.length === 0 ? (
+                <div className="px-4 py-12 text-center text-xs text-[#6E6D68]">
+                  {logs.length === 0 ? 'No events recorded yet.' : 'No matching events.'}
+                </div>
+              ) : (
+                <ul className="divide-y divide-[#E4E2DC]">
+                  {pageLogs.map((entry) => {
+                    const isDonation = entry.kind === 'donation';
+                    const timestamp = entry.updatedAt || entry.timestamp;
+
+                    return (
+                      <li
+                        key={entry.id}
+                        className="px-3.5 py-3 transition-colors hover:bg-[#FAF9F6] sm:px-4"
+                      >
+                        {/* Mobile-first stacked layout (< md) */}
+                        <div className="space-y-1.5 md:hidden">
+                          <div className="flex items-baseline justify-between gap-3">
+                            <span className="truncate text-sm font-semibold text-[#141413]">
+                              {isDonation ? entry.donorName : 'Security rule'}
+                            </span>
+                            <span className="shrink-0 font-mono text-sm font-semibold tabular-nums text-[#141413]">
+                              {isDonation ? formatAmount(entry.amount, entry.currency) : '—'}
+                            </span>
                           </div>
-                          <time dateTime={timestamp} className="font-mono tabular-nums">
-                            {formatRelativeTime(timestamp)}
-                          </time>
-                        </div>
-                      </div>
 
-                      {/* Desktop structured row (>= md) */}
-                      <div className="hidden items-baseline gap-3 md:grid md:grid-cols-[110px_1fr_84px_110px_76px]">
-                        <div>
-                          <StatusIndicator status={entry.status} />
-                        </div>
-
-                        <div className="min-w-0">
-                          <p className="truncate text-sm font-medium text-[#141413]">
-                            {isDonation ? entry.donorName : 'Security rule'}
-                          </p>
-                          <p className="mt-0.5 truncate text-xs text-[#6E6D68]">
+                          <p className="break-words text-xs leading-relaxed text-[#454440]">
                             {isDonation ? entry.message || 'No message' : entry.detail || '—'}
                           </p>
+
+                          <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-[#6E6D68]">
+                            <div className="flex items-center gap-2.5">
+                              <StatusIndicator status={entry.status} />
+                              <span className="font-mono uppercase">{entry.provider}</span>
+                            </div>
+                            <time dateTime={timestamp} className="font-mono tabular-nums">
+                              {formatRelativeTime(timestamp)}
+                            </time>
+                          </div>
                         </div>
 
-                        <span className="font-mono text-xs uppercase text-[#6E6D68]">
-                          {entry.provider}
-                        </span>
+                        {/* Desktop structured row (>= md) */}
+                        <div className="hidden items-baseline gap-3 md:grid md:grid-cols-[110px_1fr_84px_110px_76px]">
+                          <div>
+                            <StatusIndicator status={entry.status} />
+                          </div>
 
-                        <span className="text-right font-mono text-xs font-medium tabular-nums text-[#141413]">
-                          {isDonation ? formatAmount(entry.amount, entry.currency) : '—'}
-                        </span>
+                          <div className="min-w-0">
+                            <p className="truncate text-sm font-medium text-[#141413]">
+                              {isDonation ? entry.donorName : 'Security rule'}
+                            </p>
+                            <p className="mt-0.5 truncate text-xs text-[#6E6D68]">
+                              {isDonation ? entry.message || 'No message' : entry.detail || '—'}
+                            </p>
+                          </div>
 
-                        <time
-                          dateTime={timestamp}
-                          title={timestamp}
-                          className="text-right font-mono text-xs tabular-nums text-[#6E6D68]"
-                        >
-                          {formatClockTime(timestamp)}
-                        </time>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </section>
+                          <span className="font-mono text-xs uppercase text-[#6E6D68]">
+                            {entry.provider}
+                          </span>
 
-          {/* Compact System Summary Rail */}
-          <aside className="rounded-lg border border-[#E4E2DC] bg-white px-4 py-3">
-            <h2 className="text-[11px] font-medium uppercase tracking-wider text-[#6E6D68]">
-              System
-            </h2>
-            <dl className="mt-2 divide-y divide-[#EFECE6]">
-              <SystemRow label="Storage" value={storageLabel} />
-              <SystemRow
-                label="Providers"
-                value={(status?.providers || []).join(', ') || 'None'}
-                mono
-              />
-              <SystemRow
-                label="Idempotency"
-                value={
-                  status?.idempotency
-                    ? `${status.idempotency.size} / ${status.idempotency.maxSize}`
-                    : '-'
-                }
-                mono
-              />
-              <SystemRow
-                label="Replay TTL"
-                value={
-                  status?.idempotency?.ttlMs
-                    ? `${Math.round(status.idempotency.ttlMs / 3600000)}h`
-                    : '-'
-                }
-                mono
-              />
-              <SystemRow
-                label="Lease window"
-                value={status?.queue ? `${Math.round(status.queue.leaseMs / 1000)}s` : '-'}
-                mono
-              />
-            </dl>
-          </aside>
-        </div>
+                          <span className="text-right font-mono text-xs font-medium tabular-nums text-[#141413]">
+                            {isDonation ? formatAmount(entry.amount, entry.currency) : '—'}
+                          </span>
+
+                          <time
+                            dateTime={timestamp}
+                            title={timestamp}
+                            className="text-right font-mono text-xs tabular-nums text-[#6E6D68]"
+                          >
+                            {formatClockTime(timestamp)}
+                          </time>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+
+              {filteredLogs.length > 0 ? (
+                <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-[#E4E2DC] px-3.5 py-2.5 text-xs text-[#6E6D68] sm:px-4">
+                  <label className="flex items-center gap-2">
+                    Rows per page
+                    <select
+                      value={pageSize}
+                      onChange={(e) => {
+                        setPageSize(Number(e.target.value));
+                        setPageIndex(0);
+                      }}
+                      className="min-h-9 cursor-pointer rounded-md border border-[#D4D2CC] bg-white px-2 text-xs text-[#141413] focus:border-[#141413] focus:outline-none"
+                    >
+                      {PAGE_SIZES.map((size) => (
+                        <option key={size} value={size}>
+                          {size}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <nav aria-label="Event pages" className="flex items-center gap-2">
+                    <span className="tabular-nums" aria-live="polite">
+                      {pageStart + 1}–{pageStart + pageLogs.length} of {filteredLogs.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setPageIndex(currentPage - 1)}
+                      disabled={currentPage === 0}
+                      className="min-h-9 cursor-pointer rounded-md border border-[#D4D2CC] bg-white px-2.5 font-medium text-[#141413] transition-colors hover:bg-[#EFECE6] disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      Previous
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPageIndex(currentPage + 1)}
+                      disabled={currentPage === pageCount - 1}
+                      className="min-h-9 cursor-pointer rounded-md border border-[#D4D2CC] bg-white px-2.5 font-medium text-[#141413] transition-colors hover:bg-[#EFECE6] disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      Next
+                    </button>
+                  </nav>
+                </div>
+              ) : null}
+            </section>
+          </>
+        )}
       </main>
     </div>
   );

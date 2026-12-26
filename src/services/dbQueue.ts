@@ -1,8 +1,16 @@
 import crypto from 'node:crypto';
 import type { Knex } from 'knex';
 import type { NormalizedDonation } from '../providers/base.js';
-import type { AckResult, DonationStatus, LogEntry, QueueStatus, SecurityLogEntry } from '../types.js';
+import type {
+  AckResult,
+  DonationStatus,
+  EnqueueOptions,
+  LogEntry,
+  QueueStatus,
+  SecurityLogEntry,
+} from '../types.js';
 import { DuplicateDonationError, errorMessage, QueueFullError } from '../utils/errors.js';
+import { playerPatterns } from './playerMatch.js';
 
 /** `donations` row. BIGINT columns arrive as strings from pg, so always pass them through Number(). */
 interface DonationRow {
@@ -127,7 +135,11 @@ export class DbDonationQueue {
    * Atomically claims the idempotency key and enqueues the donation in a single transaction.
    * Rolls back completely if the queue is full so transient 503s remain retryable.
    */
-  async enqueue(donation: NormalizedDonation, now = Date.now()): Promise<void> {
+  async enqueue(
+    donation: NormalizedDonation,
+    { holdMs = 0 }: EnqueueOptions = {},
+    now = Date.now()
+  ): Promise<void> {
     try {
       await this.#db.transaction(async (trx) => {
         // 1. Atomic idempotency claim (prevents TOCTOU race across replicas)
@@ -175,8 +187,8 @@ export class DbDonationQueue {
           amount: donation.amount,
           currency: donation.currency,
           message: donation.message,
-          status: 'queued',
-          leased_until: 0,
+          status: holdMs > 0 ? 'in_flight' : 'queued',
+          leased_until: holdMs > 0 ? now + holdMs : 0,
           created_at: donation.createdAt,
           received_at: donation.receivedAt,
           updated_at: donation.receivedAt,
@@ -198,11 +210,25 @@ export class DbDonationQueue {
     }
   }
 
+  /** Ends a lease early so the next poll can deliver the donation. No-op once acknowledged. */
+  async release(id: string): Promise<void> {
+    await this.#db('donations').where({ id, status: 'in_flight' }).update({
+      status: 'queued',
+      leased_until: 0,
+      updated_at: new Date().toISOString(),
+    });
+  }
+
   /**
-   * Atomically leases up to `limit` pending or lease-expired donations for Roblox.
+   * Atomically leases up to `limit` pending or lease-expired donations for Roblox, only those
+   * belonging to `players` if given.
    * Uses `FOR UPDATE SKIP LOCKED` so concurrent game servers never block or double-deliver.
    */
-  async poll(limit = 10, now = Date.now()): Promise<NormalizedDonation[]> {
+  async poll(
+    limit = 10,
+    now = Date.now(),
+    players?: string[]
+  ): Promise<NormalizedDonation[]> {
     const leasedUntil = now + this.#leaseMs;
     const nowIso = new Date(now).toISOString();
 
@@ -221,6 +247,15 @@ export class DbDonationQueue {
         )
         .whereIn('status', ['queued', 'in_flight'])
         .andWhere('leased_until', '<=', now)
+        .andWhere((owned) => {
+          if (players) {
+            const operator = this.#db.client.config.client === 'pg' ? '~' : 'regexp';
+            const patterns = playerPatterns(players);
+            owned
+              .whereRaw(`lower(donor_name) ${operator} ?`, [patterns.donorName])
+              .orWhereRaw(`lower(message) ${operator} ?`, [patterns.message]);
+          }
+        })
         .orderBy('received_at', 'asc')
         .limit(limit)
         .forUpdate()
@@ -294,6 +329,15 @@ export class DbDonationQueue {
     );
   }
 
+  /** Records an authenticated test notification so the dashboard can confirm the connection. */
+  async recordTest(provider: string): Promise<void> {
+    await this.#insertAuthenticatedSecurityLog(
+      provider,
+      'test_received',
+      'Test notification received'
+    );
+  }
+
   /**
    * Records pre-auth / unauthenticated webhook rejections strictly in memory
    * so spoofed floods can NEVER amplify writes or exhaust DB storage.
@@ -307,10 +351,8 @@ export class DbDonationQueue {
     const cutoffMs = now - this.#retentionMs;
     const cutoffIso = new Date(cutoffMs).toISOString();
 
-    await this.#db('donations')
-      .where({ status: 'acknowledged' })
-      .andWhere('received_at', '<', cutoffIso)
-      .del();
+    // Includes donations no player ever claimed, which would otherwise fill the queue for good.
+    await this.#db('donations').where('received_at', '<', cutoffIso).del();
 
     await this.#db('security_logs').where('created_at_ms', '<', cutoffMs).del();
   }

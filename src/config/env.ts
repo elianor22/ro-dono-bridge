@@ -7,7 +7,7 @@ type RawEnv = Record<string, string | undefined>;
 const PLACEHOLDER_PREFIXES = ['replace_with_', 'changeme', 'example_', 'your_'];
 const DB_PLACEHOLDER_MARKERS = ['your_project_ref', 'your_db_password', 'replace_with_'];
 
-function isNonPlaceholderSecret(value: string): boolean {
+export function isNonPlaceholderSecret(value: string): boolean {
   const lower = value.toLowerCase();
   if (PLACEHOLDER_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
     return false;
@@ -26,6 +26,10 @@ const secretSchema = (name: string, minLength = 32) =>
     .trim()
     .min(minLength, `${name} must be at least ${minLength} characters`)
     .refine(isNonPlaceholderSecret, `${name} must not use a placeholder or low-entropy value`);
+
+// Treats `NAME=` in .env the same as leaving the variable out.
+const optionalEnv = <T extends z.ZodType>(schema: T) =>
+  z.preprocess((val) => (val === '' ? undefined : val), schema.optional());
 
 const booleanStringSchema = (defaultVal: boolean) =>
   z
@@ -68,6 +72,25 @@ const corsOriginsSchema = z
     return origins;
   });
 
+// Tokens are trusted based on keys fetched from this origin, so plain http is only for local stacks.
+const supabaseUrlSchema = z
+  .string({ error: 'SUPABASE_URL is required' })
+  .trim()
+  .transform((raw, ctx) => {
+    const url = URL.canParse(raw) ? new URL(raw) : null;
+    const isLocal = url?.hostname === 'localhost' || url?.hostname === '127.0.0.1';
+    if (!url || (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLocal))) {
+      ctx.addIssue({ code: 'custom', message: 'SUPABASE_URL must be an https:// URL' });
+      return z.NEVER;
+    }
+    return url.origin;
+  });
+
+/** True for databases hosted by Supabase, whether reached directly or through its pooler. */
+export function isSupabaseDatabase(rawUrl: string): boolean {
+  return URL.canParse(rawUrl) && /\.supabase\.(co|com)$/i.test(new URL(rawUrl).hostname);
+}
+
 function inferDbClientFromUrl(rawUrl: string): DbDialect | null {
   const parsed = new URL(rawUrl);
   if (parsed.protocol === 'postgres:' || parsed.protocol === 'postgresql:') {
@@ -87,7 +110,11 @@ const dbFields = {
   DB_SSL_REJECT_UNAUTHORIZED: booleanStringSchema(true),
   DB_SSL_CA: z.string().trim().optional().default(''),
   DB_POOL_MAX: z.coerce.number().int().min(1).max(50).default(10),
-  DB_AUTO_MIGRATE: booleanStringSchema(true),
+  // Unset means on, except on Supabase: only supabase/migrations closes the tables to its Data API.
+  DB_AUTO_MIGRATE: z
+    .enum(['true', 'false'])
+    .optional()
+    .transform((v) => (v === undefined ? undefined : v === 'true')),
   DB_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(30),
 };
 
@@ -165,8 +192,12 @@ const envSchema = z
     CORS_ORIGINS: corsOriginsSchema,
 
     ROBLOX_API_KEY: secretSchema('ROBLOX_API_KEY', 32),
-    ADMIN_API_KEY: secretSchema('ADMIN_API_KEY', 32),
-    SAWERIA_WEBHOOK_SECRET: secretSchema('SAWERIA_WEBHOOK_SECRET', 16),
+    SUPABASE_URL: supabaseUrlSchema,
+
+    // Optional push delivery; without both, Roblox servers only poll.
+    ROBLOX_UNIVERSE_ID: optionalEnv(z.string().regex(/^\d{1,20}$/, 'must be a numeric universe ID')),
+    ROBLOX_OPEN_CLOUD_KEY: optionalEnv(secretSchema('ROBLOX_OPEN_CLOUD_KEY', 32)),
+    ROBLOX_MESSAGING_TOPIC: z.string().regex(/^[\w-]{1,80}$/).default('Donation'),
 
     ...dbFields,
 
@@ -178,11 +209,11 @@ const envSchema = z
     ADMIN_LOG_MAX_ITEMS: z.coerce.number().int().min(20).max(1000).default(200),
   })
   .superRefine((data, ctx) => {
-    if (data.ROBLOX_API_KEY === data.ADMIN_API_KEY) {
+    if (Boolean(data.ROBLOX_UNIVERSE_ID) !== Boolean(data.ROBLOX_OPEN_CLOUD_KEY)) {
       ctx.addIssue({
         code: 'custom',
-        path: ['ADMIN_API_KEY'],
-        message: 'ADMIN_API_KEY and ROBLOX_API_KEY must be distinct secrets',
+        path: ['ROBLOX_OPEN_CLOUD_KEY'],
+        message: 'ROBLOX_UNIVERSE_ID and ROBLOX_OPEN_CLOUD_KEY must be set together',
       });
     }
 
@@ -199,6 +230,7 @@ function formatAndHandleError(error: z.ZodError, exitOnError: boolean): never {
   );
   console.error('[Startup Error] Invalid environment configuration:\n' + issues.join('\n'));
   if (exitOnError) {
+    console.error('Run "npm run setup" to create .env, or see .env.example.');
     process.exit(1);
   }
   throw new Error('Invalid environment configuration');
@@ -224,6 +256,7 @@ export function loadDbEnv(
   return Object.freeze({
     ...data,
     STORAGE_MODE: 'database' as const,
+    DB_AUTO_MIGRATE: data.DB_AUTO_MIGRATE ?? !isSupabaseDatabase(data.DATABASE_URL),
     DB_RESOLVED_CLIENT: resolvedDbClient,
   });
 }
@@ -254,6 +287,7 @@ export function loadEnv(
   return Object.freeze({
     ...data,
     STORAGE_MODE: resolvedMode,
+    DB_AUTO_MIGRATE: data.DB_AUTO_MIGRATE ?? !isSupabaseDatabase(data.DATABASE_URL),
     DB_RESOLVED_CLIENT: resolvedDbClient,
   });
 }

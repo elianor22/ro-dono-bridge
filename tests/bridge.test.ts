@@ -5,11 +5,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
-import type { Server } from 'node:http';
+import http, { type Server } from 'node:http';
 
 import type { Knex } from 'knex';
+import { type CryptoKey, exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { z } from 'zod';
 
+import {
+  needsPassword,
+  parseSupabaseConnection,
+  updateEnvText,
+} from '../scripts/lib/setupConfig.js';
 import { type AppEnv, loadDbEnv, loadEnv } from '../src/config/env.js';
 import { StableNameMigrationSource } from '../src/db/migrationSource.js';
 import { buildKnexConfig, createDbClient, SEEDS_DIR } from '../src/db/client.js';
@@ -18,6 +24,9 @@ import { seed as sampleSeed } from '../src/db/seeds/01_sample_donations.js';
 import { type CreateAppOptions, createApp } from '../src/index.js';
 import { strictIntQueryParam } from '../src/middlewares/validate.js';
 import type { NormalizedDonation } from '../src/providers/base.js';
+import { buildRobloxMessage, PUSH_HOLD_MS } from '../src/services/robloxPublisher.js';
+import { MemoryProviderStore } from '../src/services/providerStore.js';
+import { DonationQueue } from '../src/services/queue.js';
 import { DbDonationQueue } from '../src/services/dbQueue.js';
 import { IdempotencyStore } from '../src/services/idempotency.js';
 import { sanitizeDonorName, sanitizeMessage } from '../src/services/sanitizer.js';
@@ -33,6 +42,41 @@ interface OverviewResponse {
   logs: LogEntry[];
 }
 
+const ADMIN_ID = '7f1b7a52-3c1e-4f7e-9d55-0a4c1c1f0001';
+const USER_ID = '7f1b7a52-3c1e-4f7e-9d55-0a4c1c1f0002';
+const lookupRole = async (id: string) =>
+  id === ADMIN_ID ? 'admin' : id === USER_ID ? 'user' : null;
+
+// Stands in for Supabase Auth: serves the public half of a throwaway signing key.
+const { publicKey, privateKey } = await generateKeyPair('ES256');
+const jwk = { ...(await exportJWK(publicKey)), kid: 'test-key', alg: 'ES256', use: 'sig' };
+const authServer = http.createServer((req, res) => {
+  res.statusCode = req.url === '/auth/v1/.well-known/jwks.json' ? 200 : 404;
+  res.setHeader('content-type', 'application/json');
+  res.end(JSON.stringify({ keys: [jwk] }));
+});
+await new Promise<void>((resolve) => authServer.listen(0, '127.0.0.1', resolve));
+authServer.unref();
+const supabaseUrl = `http://127.0.0.1:${(authServer.address() as AddressInfo).port}`;
+
+function signToken(
+  claims: Record<string, unknown> = {},
+  { key = privateKey, expiresAt = '1h' }: { key?: CryptoKey; expiresAt?: string | number } = {}
+): Promise<string> {
+  return new SignJWT({
+    sub: ADMIN_ID,
+    role: 'authenticated',
+    aud: 'authenticated',
+    iss: `${supabaseUrl}/auth/v1`,
+    ...claims,
+  })
+    .setProtectedHeader({ alg: 'ES256', kid: 'test-key' })
+    .setIssuedAt()
+    .setExpirationTime(expiresAt)
+    .sign(key);
+}
+const adminToken = await signToken();
+
 function createTestEnv(overrides: Record<string, string> = {}): AppEnv {
   return loadEnv({
     NODE_ENV: 'test',
@@ -40,14 +84,17 @@ function createTestEnv(overrides: Record<string, string> = {}): AppEnv {
     CORS_ORIGINS: 'http://localhost:5173',
     STORAGE_MODE: 'memory',
     ROBLOX_API_KEY: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
-    ADMIN_API_KEY: '09f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a',
-    SAWERIA_WEBHOOK_SECRET: 'saweria_super_secret_test_key_123456',
+    SUPABASE_URL: supabaseUrl,
     ...overrides,
   });
 }
 
+const SAWERIA_SECRET = 'saweria_super_secret_test_key_123456';
+
 function signSaweria(rawBody: string, secret: string): string {
-  return crypto.createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex');
+  const { version, id, amount_raw, donator_name, donator_email } = JSON.parse(rawBody);
+  const signed = [version, id, amount_raw, donator_name, donator_email].join('');
+  return crypto.createHmac('sha256', secret).update(signed, 'utf8').digest('hex');
 }
 
 function recentIso(offsetMs = 0) {
@@ -59,7 +106,13 @@ async function withServer(
   options: CreateAppOptions,
   fn: (baseUrl: string) => Promise<void>
 ): Promise<void> {
-  const { app } = await createApp(env, options);
+  const { app } = await createApp(env, {
+    lookupRole,
+    providerStore: new MemoryProviderStore([
+      { name: 'saweria', enabled: true, secret: SAWERIA_SECRET },
+    ]),
+    ...options,
+  });
   const server = await new Promise<Server>((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
@@ -75,7 +128,7 @@ async function withServer(
   }
 }
 
-test('env validation fails closed on missing, placeholder, or identical secrets and defaults TRUST_PROXY=0', () => {
+test('env validation fails closed on missing or placeholder secrets and bad Supabase URLs, and defaults TRUST_PROXY=0', () => {
   const validEnv = createTestEnv();
   assert.equal(validEnv.TRUST_PROXY, 0);
 
@@ -85,22 +138,14 @@ test('env validation fails closed on missing, placeholder, or identical secrets 
     () =>
       loadEnv({
         ROBLOX_API_KEY: 'replace_with_64_char_hex_secret_for_roblox_server_polling_only',
-        ADMIN_API_KEY: '09f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a',
-        SAWERIA_WEBHOOK_SECRET: 'saweria_super_secret_test_key_123456',
+        SUPABASE_URL: supabaseUrl,
       }),
     /Invalid environment configuration/
   );
 
-  const sameKey = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90';
-  assert.throws(
-    () =>
-      loadEnv({
-        ROBLOX_API_KEY: sameKey,
-        ADMIN_API_KEY: sameKey,
-        SAWERIA_WEBHOOK_SECRET: 'saweria_super_secret_test_key_123456',
-      }),
-    /Invalid environment configuration/
-  );
+  for (const badUrl of ['', 'not-a-url', 'http://project.supabase.co', 'ftp://127.0.0.1']) {
+    assert.throws(() => createTestEnv({ SUPABASE_URL: badUrl }), /Invalid environment configuration/);
+  }
 });
 
 test('loadDbEnv enforces least privilege for migrations without requiring API/webhook secrets', () => {
@@ -159,6 +204,42 @@ test('database env validation supports Supabase PostgreSQL and MySQL and fails c
   );
 });
 
+test('Knex migrations stay off by default on Supabase, where they would create tables without RLS', () => {
+  const supabase =
+    'postgresql://postgres.abcd1234:StrongPass99!@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres';
+  const selfHosted = 'postgresql://dono_user:StrongPass99!@db.example.com:5432/bridge';
+  assert.equal(createTestEnv({ STORAGE_MODE: 'database', DATABASE_URL: supabase }).DB_AUTO_MIGRATE, false);
+  assert.equal(createTestEnv({ STORAGE_MODE: 'database', DATABASE_URL: selfHosted }).DB_AUTO_MIGRATE, true);
+  assert.equal(loadDbEnv({ DATABASE_URL: supabase }).DB_AUTO_MIGRATE, false);
+  assert.equal(loadDbEnv({ DATABASE_URL: supabase, DB_AUTO_MIGRATE: 'true' }).DB_AUTO_MIGRATE, true);
+});
+
+test('setup fills in .env from a Supabase connection string without touching other settings', () => {
+  const pooler =
+    'postgresql://postgres.abcd1234:[YOUR-PASSWORD]@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres';
+  assert.equal(needsPassword(pooler), true);
+  const parsed = parseSupabaseConnection(pooler, 'p@ss/w#rd$1');
+  assert.equal(parsed?.supabaseUrl, 'https://abcd1234.supabase.co');
+  assert.equal(decodeURIComponent(new URL(parsed?.databaseUrl ?? '').password), 'p@ss/w#rd$1');
+  assert.equal(new URL(parsed?.migrationUrl ?? '').port, '5432');
+
+  const direct = parseSupabaseConnection(
+    'postgresql://postgres:[YOUR-DATABASE-PASSWORD]@db.abcd1234.supabase.co:5432/postgres',
+    'secret'
+  );
+  assert.equal(direct?.supabaseUrl, 'https://abcd1234.supabase.co');
+  assert.equal(parseSupabaseConnection('postgresql://u:p@localhost:5432/db'), null);
+  assert.equal(parseSupabaseConnection('nonsense'), null);
+
+  assert.equal(
+    updateEnvText('# note\nPORT=4000\n#DATABASE_URL=old\nSUPABASE_URL=a\n', {
+      SUPABASE_URL: 'b$&',
+      DATABASE_URL: 'c',
+    }),
+    '# note\nPORT=4000\n#DATABASE_URL=old\nSUPABASE_URL=b$&\nDATABASE_URL=c\n'
+  );
+});
+
 test('createDbClient configures Knex for both PostgreSQL (Supabase) and MySQL dialects', async () => {
   const pgEnv = createTestEnv({
     STORAGE_MODE: 'database',
@@ -168,7 +249,8 @@ test('createDbClient configures Knex for both PostgreSQL (Supabase) and MySQL di
   const pgDb = createDbClient(pgEnv);
   assert.equal(pgDb.client.config.client, 'pg');
   assert.equal(pgDb.client.config.connection.port, 6543);
-  assert.deepEqual(pgDb.client.config.connection.ssl, { rejectUnauthorized: true });
+  assert.equal(pgDb.client.config.connection.ssl.rejectUnauthorized, true);
+  assert.match(pgDb.client.config.connection.ssl.ca, /BEGIN CERTIFICATE/);
   await pgDb.destroy();
 
   const mysqlEnv = createTestEnv({
@@ -294,7 +376,7 @@ test('rejects fractional <1 amount_raw and stale/future timestamps with HTTP 400
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          'saweria-callback-signature': signSaweria(raw, env.SAWERIA_WEBHOOK_SECRET),
+          'saweria-callback-signature': signSaweria(raw, SAWERIA_SECRET),
         },
         body: raw,
       });
@@ -316,7 +398,7 @@ test('concurrent duplicate webhooks and concurrent Roblox polls have zero race c
       donator_name: 'RaceTester',
       message: 'Concurrent test',
     });
-    const sig = signSaweria(dupPayload, env.SAWERIA_WEBHOOK_SECRET);
+    const sig = signSaweria(dupPayload, SAWERIA_SECRET);
 
     const webhookResponses = await Promise.all(
       Array.from({ length: 15 }, () =>
@@ -348,7 +430,7 @@ test('concurrent duplicate webhooks and concurrent Roblox polls have zero race c
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          'saweria-callback-signature': signSaweria(payload, env.SAWERIA_WEBHOOK_SECRET),
+          'saweria-callback-signature': signSaweria(payload, SAWERIA_SECRET),
         },
         body: payload,
       });
@@ -404,13 +486,13 @@ test('end-to-end webhook, deduplicated ack, cache-control, overview endpoint, an
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        'saweria-callback-signature': signSaweria(extraPayload, env.SAWERIA_WEBHOOK_SECRET),
+        'saweria-callback-signature': signSaweria(extraPayload, SAWERIA_SECRET),
       },
       body: extraPayload,
     });
     assert.equal(extraRes.status, 400);
 
-    const sig = signSaweria(validPayload, env.SAWERIA_WEBHOOK_SECRET);
+    const sig = signSaweria(validPayload, SAWERIA_SECRET);
     const okRes = await fetch(`${baseUrl}/api/webhook/saweria`, {
       method: 'POST',
       headers: {
@@ -432,7 +514,7 @@ test('end-to-end webhook, deduplicated ack, cache-control, overview endpoint, an
     assert.equal(dupRes.status, 200);
 
     const adminOnRoblox = await fetch(`${baseUrl}/api/roblox/poll`, {
-      headers: { Authorization: `Bearer ${env.ADMIN_API_KEY}` },
+      headers: { Authorization: `Bearer ${adminToken}` },
     });
     assert.equal(adminOnRoblox.status, 401);
 
@@ -469,7 +551,7 @@ test('end-to-end webhook, deduplicated ack, cache-control, overview endpoint, an
     assert.deepEqual(ackJson.notFound, []);
 
     const overviewRes = await fetch(`${baseUrl}/api/admin/overview?limit=50`, {
-      headers: { Authorization: `Bearer ${env.ADMIN_API_KEY}` },
+      headers: { Authorization: `Bearer ${adminToken}` },
     });
     assert.equal(overviewRes.status, 200);
     assert.equal(overviewRes.headers.get('cache-control'), 'no-store');
@@ -505,6 +587,14 @@ test('CORS blocks unknown origins and SPA fallback does not swallow /api/* 404s'
         'http://localhost:5173'
       );
 
+      // The dashboard must work on its own domain without listing it in CORS_ORIGINS.
+      const sameHostRes = await fetch(`${baseUrl}/api/health`, { headers: { Origin: baseUrl } });
+      assert.equal(sameHostRes.status, 200);
+      const otherPortRes = await fetch(`${baseUrl}/api/health`, {
+        headers: { Origin: 'http://127.0.0.1:1' },
+      });
+      assert.equal(otherPortRes.status, 403);
+
       const missingApiRes = await fetch(`${baseUrl}/api/nonexistent`);
       assert.equal(missingApiRes.status, 404);
       const missingApiJson = (await missingApiRes.json()) as { error: string };
@@ -533,7 +623,7 @@ test('zero-trust validation rejects bad methods, unexpected queries, HPP, bad Co
     assert.equal(
       (
         await fetch(`${baseUrl}/api/admin/status?debug=1`, {
-          headers: { Authorization: `Bearer ${env.ADMIN_API_KEY}` },
+          headers: { Authorization: `Bearer ${adminToken}` },
         })
       ).status,
       400
@@ -581,7 +671,7 @@ test('zero-trust validation rejects bad methods, unexpected queries, HPP, bad Co
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        'saweria-callback-signature': signSaweria(protoPayload, env.SAWERIA_WEBHOOK_SECRET),
+        'saweria-callback-signature': signSaweria(protoPayload, SAWERIA_SECRET),
       },
       body: protoPayload,
     });
@@ -591,7 +681,7 @@ test('zero-trust validation rejects bad methods, unexpected queries, HPP, bad Co
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        'saweria-callback-signature': signSaweria('[]', env.SAWERIA_WEBHOOK_SECRET),
+        'saweria-callback-signature': signSaweria('[]', SAWERIA_SECRET),
       },
       body: '[]',
     });
@@ -631,7 +721,7 @@ test('omitted limit falls back to the default on every endpoint that accepts it'
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          'saweria-callback-signature': signSaweria(payload, env.SAWERIA_WEBHOOK_SECRET),
+          'saweria-callback-signature': signSaweria(payload, SAWERIA_SECRET),
         },
         body: payload,
       });
@@ -641,8 +731,8 @@ test('omitted limit falls back to the default on every endpoint that accepts it'
     const results: Record<string, number> = {};
     for (const [route, key] of [
       ['/api/roblox/poll', env.ROBLOX_API_KEY],
-      ['/api/admin/overview', env.ADMIN_API_KEY],
-      ['/api/admin/logs', env.ADMIN_API_KEY],
+      ['/api/admin/overview', adminToken],
+      ['/api/admin/logs', adminToken],
     ] as const) {
       const res = await fetch(`${baseUrl}${route}`, {
         headers: { Authorization: `Bearer ${key}` },
@@ -673,4 +763,478 @@ test('strictIntQueryParam applies each default when the key is missing and still
       assert.equal(schema.safeParse({ limit: bad }).success, false, `accepted ${String(bad)}`);
     }
   }
+});
+
+test('admin API accepts only valid Supabase logins whose profile role is admin', async () => {
+  const forged = await generateKeyPair('ES256');
+  const unsigned = `${Buffer.from('{"alg":"none"}').toString('base64url')}.${adminToken.split('.')[1]}.x`;
+  const cases: [label: string, token: string, status: number][] = [
+    ['admin', adminToken, 200],
+    ['signed in without admin role', await signToken({ sub: USER_ID }), 403],
+    ['no profile', await signToken({ sub: '7f1b7a52-3c1e-4f7e-9d55-0a4c1c1f0003' }), 403],
+    ['self-assigned metadata role', await signToken({ sub: USER_ID, user_metadata: { role: 'admin' } }), 403],
+    ['forged signature', await signToken({}, { key: forged.privateKey }), 401],
+    ['alg none', unsigned, 401],
+    ['expired', await signToken({}, { expiresAt: Math.floor(Date.now() / 1000) - 60 }), 401],
+    ['another project', await signToken({ iss: 'https://other.supabase.co/auth/v1' }), 401],
+    ['wrong audience', await signToken({ aud: 'other' }), 401],
+    ['anon role', await signToken({ role: 'anon' }), 401],
+    ['anonymous user', await signToken({ is_anonymous: true }), 401],
+    ['old static key', '09f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a', 401],
+  ];
+
+  // Fresh app per case so the failed-login limiter does not interfere.
+  await Promise.all(
+    cases.map(([label, token, status]) =>
+      withServer(createTestEnv(), {}, async (baseUrl) => {
+        const res = await fetch(`${baseUrl}/api/admin/overview`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        assert.equal(res.status, status, label);
+      })
+    )
+  );
+});
+
+test('admin API fails closed with 503 when signing keys are unavailable and denies all without profiles', async () => {
+  const downUrl = 'http://127.0.0.1:9';
+  const token = await signToken({ iss: `${downUrl}/auth/v1` });
+  await withServer(createTestEnv({ SUPABASE_URL: downUrl }), {}, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/api/admin/overview`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(res.status, 503);
+  });
+
+  await withServer(createTestEnv(), { lookupRole: undefined }, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/api/admin/overview`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(res.status, 403);
+  });
+});
+
+function sampleDonation(overrides: Partial<NormalizedDonation> = {}): NormalizedDonation {
+  return {
+    id: 'saweria:tx-1',
+    provider: 'saweria',
+    transactionId: 'tx-1',
+    donorName: 'Budi',
+    amount: 10000,
+    currency: 'IDR',
+    message: 'halo',
+    createdAt: recentIso(),
+    receivedAt: recentIso(),
+    ...overrides,
+  };
+}
+
+test('donations are pushed to Roblox once, and polling delivers only what the push did not', async () => {
+  const openCloudKey = 'open_cloud_test_key_0123456789abcdef';
+  const received: { url?: string; key: unknown; body: { topic: string; message: string } }[] = [];
+  let robloxStatus = 200;
+  let failuresLeft = Infinity;
+  const roblox = http.createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    received.push({ url: req.url, key: req.headers['x-api-key'], body: JSON.parse(raw) });
+    res.statusCode = robloxStatus !== 200 && failuresLeft-- > 0 ? robloxStatus : 200;
+    res.end();
+  });
+  await new Promise<void>((resolve) => roblox.listen(0, '127.0.0.1', resolve));
+  const robloxApiUrl = `http://127.0.0.1:${(roblox.address() as AddressInfo).port}`;
+  const env = createTestEnv({
+    ROBLOX_UNIVERSE_ID: '123456',
+    ROBLOX_OPEN_CLOUD_KEY: openCloudKey,
+  });
+
+  try {
+    await withServer(env, { robloxApiUrl }, async (baseUrl) => {
+      const donate = async (id: string) => {
+        const raw = JSON.stringify({ created_at: recentIso(), id, amount_raw: 5000, message: 'hi' });
+        const res = await fetch(`${baseUrl}/api/webhook/saweria`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'saweria-callback-signature': signSaweria(raw, SAWERIA_SECRET),
+          },
+          body: raw,
+        });
+        return res.status;
+      };
+      const poll = async () => {
+        const res = await fetch(`${baseUrl}/api/roblox/poll`, {
+          headers: { Authorization: `Bearer ${env.ROBLOX_API_KEY}` },
+        });
+        return ((await res.json()) as PollResponse).donations.map((d) => d.id);
+      };
+      const until = async (check: () => boolean | Promise<boolean>) => {
+        for (let i = 0; i < 100 && !(await check()); i++) await new Promise((r) => setTimeout(r, 20));
+      };
+
+      assert.equal(await donate('tx-push'), 202);
+      assert.equal(await donate('tx-push'), 200);
+      await until(() => received.length > 0);
+      assert.equal(received.length, 1);
+      assert.equal(received[0]?.url, '/cloud/v2/universes/123456:publishMessage');
+      assert.equal(received[0]?.key, openCloudKey);
+      assert.equal(received[0]?.body.topic, 'Donation');
+      assert.equal(JSON.parse(received[0]?.body.message ?? '').id, 'saweria:tx-push');
+      assert.deepEqual(await poll(), [], 'held while waiting for the game to acknowledge');
+
+      // A dashboard test uses only the chosen route: the push or the queue.
+      const sendTest = async (username: string, token?: string, via = 'push') => {
+        const res = await fetch(`${baseUrl}/api/admin/roblox/test`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            Authorization: `Bearer ${token ?? (await signToken())}`,
+          },
+          body: JSON.stringify({ username, via }),
+        });
+        const text = await res.text();
+        assert.ok(!text.includes(openCloudKey), 'key leaked');
+        return { status: res.status, text };
+      };
+      assert.equal((await sendTest('Budi_01', await signToken({ sub: USER_ID }))).status, 403);
+      assert.equal((await sendTest('not a name')).status, 400);
+      assert.equal(received.length, 1);
+      assert.equal((await sendTest('Budi_01')).status, 200);
+      const testMessage = JSON.parse(received[1]?.body.message ?? '');
+      assert.match(testMessage.id, /^test:\S+$/);
+      assert.equal(testMessage.donorName, 'Budi_01');
+      assert.equal(testMessage.amount, 0);
+      robloxStatus = 403;
+      const rejected = await sendTest('Budi_01');
+      assert.equal(rejected.status, 503);
+      assert.match(rejected.text, /HTTP 403: check ROBLOX_UNIVERSE_ID/);
+      assert.deepEqual(await poll(), []);
+      const pushes = received.length;
+      assert.equal((await sendTest('Budi_01', undefined, 'other')).status, 400);
+      assert.equal((await sendTest('Budi_01', undefined, 'poll')).status, 200);
+      const queued = await poll();
+      assert.equal(queued.length, 1);
+      assert.match(queued[0] ?? '', /^test:\S+$/);
+      assert.equal(received.length, pushes);
+
+      // A brief outage is retried and never reaches polling.
+      const attempts = (id: string) =>
+        received.filter((r) => JSON.parse(r.body.message).id === `saweria:${id}`).length;
+      robloxStatus = 503;
+      failuresLeft = 1;
+      assert.equal(await donate('tx-blip'), 202);
+      await until(() => attempts('tx-blip') === 2);
+      assert.equal(attempts('tx-blip'), 2);
+      assert.deepEqual(await poll(), []);
+
+      // Retrying cannot fix a bad key or a rate limit, so polling takes over at once.
+      failuresLeft = Infinity;
+      for (const status of [403, 429]) {
+        robloxStatus = status;
+        assert.equal(await donate(`tx-${status}`), 202);
+        let ids: string[] = [];
+        await until(async () => (ids = await poll()).length > 0);
+        assert.deepEqual(ids, [`saweria:tx-${status}`]);
+        assert.equal(attempts(`tx-${status}`), 1);
+      }
+
+      robloxStatus = 500;
+      assert.equal(await donate('tx-fail'), 202);
+      let polled: string[] = [];
+      await until(async () => (polled = await poll()).length > 0);
+      assert.deepEqual(polled, ['saweria:tx-fail']);
+      assert.equal(attempts('tx-fail'), 3);
+
+      const ack = await fetch(`${baseUrl}/api/roblox/ack`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          Authorization: `Bearer ${env.ROBLOX_API_KEY}`,
+        },
+        body: JSON.stringify({ ids: ['saweria:tx-push', 'saweria:tx-fail'] }),
+      });
+      assert.equal(((await ack.json()) as AckResult).acknowledged, 2);
+    });
+  } finally {
+    roblox.close();
+  }
+
+  const partials: Record<string, string>[] = [
+    { ROBLOX_UNIVERSE_ID: '123456' },
+    { ROBLOX_OPEN_CLOUD_KEY: openCloudKey },
+  ];
+  for (const partial of partials) {
+    assert.throws(() => createTestEnv(partial), /Invalid environment configuration/);
+  }
+  assert.equal(createTestEnv({ ROBLOX_UNIVERSE_ID: '', ROBLOX_OPEN_CLOUD_KEY: '' }).ROBLOX_UNIVERSE_ID, undefined);
+});
+
+test('a pushed donation nobody acknowledged becomes pollable after the push hold', () => {
+  const queue = new DonationQueue({ leaseMs: 30_000 });
+  queue.enqueue(sampleDonation(), { holdMs: PUSH_HOLD_MS });
+  assert.equal(queue.poll(10).length, 0);
+  assert.equal(queue.poll(10, Date.now() + PUSH_HOLD_MS + 1).length, 1);
+});
+
+test('Roblox messages stay under 1 KiB without breaking characters', () => {
+  assert.equal(JSON.parse(buildRobloxMessage(sampleDonation())).message, 'halo');
+
+  const donorName = '名'.repeat(50);
+  const json = buildRobloxMessage(
+    sampleDonation({ id: `saweria:${'界'.repeat(128)}`, donorName, message: '🎉'.repeat(100) })
+  );
+  assert.ok(Buffer.byteLength(json) <= 1024);
+  const parsed = JSON.parse(json);
+  assert.equal(parsed.donorName, donorName);
+  assert.match(parsed.message, /^(🎉)+$/u);
+});
+
+test('Saweria signature covers the joined fields, as Saweria sends it, not the raw body', async () => {
+  await withServer(createTestEnv(), {}, async (baseUrl) => {
+    const raw = JSON.stringify({
+      version: '2021.07',
+      created_at: recentIso(),
+      id: 'b1f7c1de-0000-4000-8000-000000000001',
+      type: 'donation',
+      amount_raw: 69420,
+      cut: 3471,
+      donator_name: 'Someguy',
+      donator_email: 'someguy@example.com',
+      message: 'halo',
+    });
+    const hmac = (data: string) =>
+      crypto.createHmac('sha256', SAWERIA_SECRET).update(data).digest('hex');
+    const send = async (signature: string) =>
+      (
+        await fetch(`${baseUrl}/api/webhook/saweria`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'saweria-callback-signature': signature },
+          body: raw,
+        })
+      ).status;
+
+    assert.equal(await send(hmac(raw)), 401);
+    assert.equal(
+      await send(
+        hmac('2021.07b1f7c1de-0000-4000-8000-00000000000169420Someguysomeguy@example.com')
+      ),
+      202
+    );
+  });
+});
+
+test('Trakteer and SociaBuzz donations are verified by token, normalized, and deduplicated', async () => {
+  const providerStore = new MemoryProviderStore([
+    { name: 'trakteer', enabled: true, secret: 'trhook-abcdefghijklmnopqrstuvwx' },
+    { name: 'sociabuzz', enabled: true, secret: 'sbwhook-abcdefghijkl' },
+    { name: 'saweria', enabled: false, secret: SAWERIA_SECRET },
+  ]);
+  const env = createTestEnv();
+
+  await withServer(env, { providerStore }, async (baseUrl) => {
+    const send = async (name: string, headers: Record<string, string>, body: unknown) => {
+      const res = await fetch(`${baseUrl}/api/webhook/${name}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: JSON.stringify(body),
+      });
+      return [res.status, ((await res.json()) as { status?: string }).status];
+    };
+    const trakteer = {
+      created_at: '2024-01-01T10:00:00+07:00',
+      transaction_id: 'trx-1',
+      type: 'tip',
+      supporter_name: '<b>Budi</b>',
+      supporter_avatar: 'https://example.com/a.png',
+      supporter_message: 'Semangat',
+      media: null,
+      unit: 'Kopi',
+      quantity: 3,
+      price: 15000,
+      net_amount: 14250,
+    };
+    const trakteerAuth = { 'x-webhook-token': 'trhook-abcdefghijklmnopqrstuvwx' };
+    const sociabuzz = {
+      id: '77',
+      created_at: '2024-01-01 10:00:00',
+      supporter: 'Siti',
+      email_supporter: 'siti@private.example',
+      message: 'Halo',
+      amount: 25,
+      currency: 'MYR',
+      amount_settled: 87000,
+      currency_settled: 'IDR',
+    };
+    const sociabuzzAuth = { 'sb-webhook-token': 'sbwhook-abcdefghijkl' };
+
+    assert.deepEqual(await send('trakteer', { 'x-webhook-token': 'wrong' }, trakteer), [401, undefined]);
+    assert.deepEqual(await send('sociabuzz', {}, sociabuzz), [401, undefined]);
+    assert.deepEqual(await send('saweria', {}, {}), [404, undefined], 'disabled provider');
+
+    const testTip = { ...trakteer, transaction_id: 'test-123' };
+    assert.deepEqual(await send('trakteer', trakteerAuth, testTip), [200, 'test']);
+    assert.deepEqual(await send('trakteer', { 'x-webhook-token': 'wrong' }, testTip), [401, undefined]);
+    assert.deepEqual(
+      await send('sociabuzz', sociabuzzAuth, { ...sociabuzz, message: 'Ini hanya test notifikasi' }),
+      [200, 'test']
+    );
+
+    assert.deepEqual(await send('trakteer', trakteerAuth, trakteer), [202, 'queued']);
+    assert.deepEqual(await send('trakteer', trakteerAuth, trakteer), [200, 'duplicate']);
+    assert.deepEqual(await send('sociabuzz', sociabuzzAuth, sociabuzz), [202, 'queued']);
+    assert.deepEqual(await send('sociabuzz', sociabuzzAuth, sociabuzz), [200, 'duplicate']);
+    assert.deepEqual(
+      await send('sociabuzz', sociabuzzAuth, { ...sociabuzz, created_at: '2024-01-01 10:05:00' }),
+      [202, 'queued']
+    );
+
+    const poll = await fetch(`${baseUrl}/api/roblox/poll`, {
+      headers: { Authorization: `Bearer ${env.ROBLOX_API_KEY}` },
+    });
+    const { donations } = (await poll.json()) as PollResponse;
+    assert.deepEqual(
+      donations.map((d) => [d.provider, d.donorName, d.amount, d.currency, d.message]),
+      [
+        ['trakteer', 'Budi', 15000, 'IDR', 'Semangat'],
+        ['sociabuzz', 'Siti', 87000, 'IDR', 'Halo'],
+        ['sociabuzz', 'Siti', 87000, 'IDR', 'Halo'],
+      ]
+    );
+    assert.ok(!JSON.stringify(donations).includes('private.example'));
+  });
+});
+
+test('admins manage provider secrets, which take effect at once and are never returned', async () => {
+  const secret = 'trhook-zyxwvutsrqponmlkjihgfedc';
+  await withServer(
+    createTestEnv(),
+    { providerStore: new MemoryProviderStore() },
+    async (baseUrl) => {
+      const save = async (name: string, body: unknown, token = adminToken) => {
+        const res = await fetch(`${baseUrl}/api/admin/providers/${name}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify(body),
+        });
+        const text = await res.text();
+        assert.ok(!text.includes(secret), 'secret leaked');
+        return res.status;
+      };
+      const webhook = async () =>
+        (
+          await fetch(`${baseUrl}/api/webhook/trakteer`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-webhook-token': secret },
+            body: JSON.stringify({ transaction_id: 'trx-9', type: 'tip', price: 5000 }),
+          })
+        ).status;
+
+      assert.equal(await webhook(), 404);
+      assert.equal(await save('trakteer', { secret }, await signToken({ sub: USER_ID })), 403);
+      assert.equal(await save('trakteer', { enabled: true }), 400, 'no secret yet');
+      assert.equal(await save('trakteer', { secret: 'short' }), 400);
+      assert.equal(await save('trakteer', {}), 400);
+      assert.equal(await save('unknown', { secret }), 400);
+      assert.equal(await save('trakteer', { secret }), 200);
+      assert.equal(await webhook(), 404, 'saved but still off');
+      assert.equal(await save('trakteer', { enabled: true }), 200);
+      assert.equal(await webhook(), 202);
+      assert.equal(await save('trakteer', { enabled: false }), 200);
+      assert.equal(await webhook(), 404);
+
+      const res = await fetch(`${baseUrl}/api/admin/providers`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.deepEqual(((await res.json()) as { providers: unknown }).providers, [
+        { name: 'saweria', enabled: false, hasSecret: false, username: null },
+        { name: 'trakteer', enabled: false, hasSecret: true, username: null },
+        { name: 'sociabuzz', enabled: false, hasSecret: false, username: null },
+      ]);
+    }
+  );
+});
+
+test('the public donate links list only enabled providers with a username, without secrets', async () => {
+  const providerStore = new MemoryProviderStore([
+    { name: 'saweria', enabled: true, secret: SAWERIA_SECRET },
+    { name: 'trakteer', enabled: false, secret: 'trhook-abcdefghijkl', username: 'budi' },
+  ]);
+  const embeddable = new MemoryProviderStore([
+    { name: 'trakteer', enabled: true, secret: 'trhook-abcdefghijkl', username: 'budi' },
+  ]);
+  await withServer(createTestEnv(), { providerStore: embeddable }, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/api/donate-links`);
+    assert.match(res.headers.get('content-security-policy') ?? '', /frame-src https:(;|$)/);
+    assert.deepEqual(((await res.json()) as { links: unknown }).links, [
+      {
+        name: 'trakteer',
+        url: 'https://trakteer.id/budi/tip',
+        embedUrl: 'https://trakteer.id/v1/budi/tip/embed/modal',
+      },
+    ]);
+  });
+  await withServer(createTestEnv(), { providerStore }, async (baseUrl) => {
+    const links = async () => {
+      const text = await (await fetch(`${baseUrl}/api/donate-links`)).text();
+      assert.ok(!text.includes(SAWERIA_SECRET));
+      return (JSON.parse(text) as { links: unknown }).links;
+    };
+    const setUsername = async (username: string) =>
+      (
+        await fetch(`${baseUrl}/api/admin/providers/saweria`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', Authorization: `Bearer ${adminToken}` },
+          body: JSON.stringify({ username }),
+        })
+      ).status;
+
+    assert.deepEqual(await links(), []);
+    for (const bad of ['https://saweria.co/budi', '../admin', 'a b', '"><script>', 'x'.repeat(51)]) {
+      assert.equal(await setUsername(bad), 400, bad);
+    }
+    assert.equal(await setUsername(' budi_01 '), 200);
+    assert.deepEqual(await links(), [{ name: 'saweria', url: 'https://saweria.co/budi_01' }]);
+    assert.equal(await setUsername(''), 200);
+    assert.deepEqual(await links(), []);
+  });
+});
+
+test('polling with players returns only donations naming one of them, without leasing the rest', async () => {
+  const providerStore = new MemoryProviderStore([
+    { name: 'trakteer', enabled: true, secret: 'trhook-abcdefghijkl' },
+  ]);
+  const env = createTestEnv();
+  await withServer(env, { providerStore }, async (baseUrl) => {
+    const give = async (id: string, supporter_name: string, supporter_message = '') => {
+      const res = await fetch(`${baseUrl}/api/webhook/trakteer`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-webhook-token': 'trhook-abcdefghijkl' },
+        body: JSON.stringify({ transaction_id: id, type: 'tip', price: 5000, supporter_name, supporter_message }),
+      });
+      assert.equal(res.status, 202);
+    };
+    const poll = async (query: string) => {
+      const res = await fetch(`${baseUrl}/api/roblox/poll${query}`, {
+        headers: { Authorization: `Bearer ${env.ROBLOX_API_KEY}` },
+      });
+      if (res.status !== 200) return res.status;
+      return ((await res.json()) as PollResponse).donations.map((d) => d.transactionId);
+    };
+
+    await give('nobody', 'Hamba Allah', 'semangat');
+    await give('by-name', 'Budi_01');
+    await give('by-mention', 'Someone', 'halo @BUDI_01, semangat!');
+    await give('longer-name', 'Budi_012', 'salam @budi_0123');
+    await give('no-at-sign', 'Someone', 'budi_01 keren');
+    await give('other', '@Siti');
+
+    for (const bad of ['?players=', '?players=a,,b', '?players=.*', '?players=budi|siti']) {
+      assert.equal(await poll(bad), 400, bad);
+    }
+    assert.deepEqual(await poll('?players=stranger'), []);
+    assert.deepEqual(await poll('?players=stranger,Budi_01'), ['by-name', 'by-mention']);
+    assert.deepEqual(await poll('?players=budi_01'), [], 'leased');
+    assert.deepEqual(await poll('?players=siti'), ['other']);
+    assert.deepEqual(await poll(''), ['nobody', 'longer-name', 'no-at-sign']);
+  });
 });

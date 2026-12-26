@@ -9,6 +9,11 @@ import helmet from 'helmet';
 import type { AppEnv } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
 
+/** True when a page served by this app calls it, on whatever domain it is deployed. */
+function isSameHost(origin: string, req: Request): boolean {
+  return URL.canParse(origin) && new URL(origin).host === req.get('host')?.toLowerCase();
+}
+
 /**
  * Applies HTTP hardening, proxy trust, and strict CORS.
  * JSON body parsers are intentionally mounted per-route AFTER rate limiters
@@ -26,8 +31,11 @@ export function applySecurityMiddlewares(app: Express, env: AppEnv): void {
           scriptSrc: ["'self'"],
           styleSrc: ["'self'"],
           imgSrc: ["'self'", 'data:'],
-          connectSrc: ["'self'"],
+          // The dashboard signs in directly against Supabase Auth.
+          connectSrc: ["'self'", env.SUPABASE_URL],
           fontSrc: ["'self'"],
+          // The donation form on /donate; paying can move that frame on to a bank or e-wallet site.
+          frameSrc: ['https:'],
           objectSrc: ["'none'"],
           frameAncestors: ["'none'"],
           baseUri: ["'self'"],
@@ -57,7 +65,7 @@ export function applySecurityMiddlewares(app: Express, env: AppEnv): void {
       return next();
     }
 
-    if (origin.length > 256 || !allowedOrigins.has(origin)) {
+    if (origin.length > 256 || !(allowedOrigins.has(origin) || isSameHost(origin, req))) {
       return res.status(403).json({ error: 'Origin not allowed' });
     }
 

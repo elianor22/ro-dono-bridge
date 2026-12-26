@@ -1,7 +1,11 @@
-import { StrictMode } from 'react';
+import { lazy, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import './index.css';
-import App from './App';
+
+// Separate bundles, so donors do not download the admin dashboard.
+const Page = lazy(() =>
+  window.location.pathname === '/donate' ? import('./DonatePage') : import('./App')
+);
 
 const container = document.getElementById('root');
 if (!container) {
@@ -10,6 +14,8 @@ if (!container) {
 
 createRoot(container).render(
   <StrictMode>
-    <App />
+    <Suspense>
+      <Page />
+    </Suspense>
   </StrictMode>
 );

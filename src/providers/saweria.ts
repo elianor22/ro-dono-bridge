@@ -1,8 +1,11 @@
 import type { Request } from 'express';
 import { z } from 'zod';
-import { BaseProvider, type NormalizedDonation, NormalizedDonationSchema } from './base.js';
-import { sanitizeDonorName, sanitizeMessage } from '../services/sanitizer.js';
+import { BaseProvider, type NormalizedDonation, normalizeDonation } from './base.js';
 import { WebhookAuthError, WebhookValidationError } from '../utils/errors.js';
+
+// Saweria signs these body fields joined without a separator, not the raw body.
+const SIGNED_FIELDS = ['version', 'id', 'amount_raw', 'donator_name', 'donator_email'];
+const TEST_ID = '00000000-0000-0000-0000-000000000000';
 
 const saweriaPayloadSchema = z
   .object({
@@ -54,14 +57,21 @@ export class SaweriaProvider extends BaseProvider {
   }
 
   /**
-   * Verifies Saweria's HMAC-SHA256 signature header against the raw request body.
+   * Verifies Saweria's HMAC-SHA256 signature header. It covers SIGNED_FIELDS only, so the message and
+   * timestamp are not authenticated.
    */
   verifySignature(req: Request): void {
     const signature = req.get('saweria-callback-signature');
 
-    if (!BaseProvider.verifyHmacSha256Hex(req.rawBody, this.#secret, signature)) {
+    const signed = SIGNED_FIELDS.map((field) => req.body?.[field] ?? '').join('');
+
+    if (!BaseProvider.verifyHmacSha256Hex(Buffer.from(signed), this.#secret, signature)) {
       throw new WebhookAuthError('Invalid Saweria webhook signature');
     }
+  }
+
+  override isTest(body: unknown): boolean {
+    return (body as { id?: unknown } | null)?.id === TEST_ID;
   }
 
   /**
@@ -80,23 +90,14 @@ export class SaweriaProvider extends BaseProvider {
       throw new WebhookValidationError('Webhook timestamp is outside the allowed freshness window');
     }
 
-    const normalized = {
-      id: `${this.name}:${data.id}`,
-      provider: this.name,
+    return normalizeDonation(this.name, {
       transactionId: data.id,
-      donorName: sanitizeDonorName(data.donator_name),
-      amount: Math.round(data.amount_raw),
+      donorName: data.donator_name,
+      amount: data.amount_raw,
       currency: 'IDR',
-      message: sanitizeMessage(data.message),
-      createdAt: new Date(createdMs).toISOString(),
-      receivedAt: new Date(now).toISOString(),
-    };
-
-    const validated = NormalizedDonationSchema.safeParse(normalized);
-    if (!validated.success) {
-      throw new WebhookValidationError('Invalid normalized donation payload');
-    }
-
-    return validated.data;
+      message: data.message,
+      createdAt: data.created_at,
+      now,
+    });
   }
 }

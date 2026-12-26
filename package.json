@@ -2,36 +2,37 @@
   "name": "ro-dono-bridge",
   "version": "1.0.0",
   "description": "High-security modular donation webhook bridge for Roblox with a Vite + React + Tailwind dashboard",
+  "license": "MIT",
   "type": "module",
   "main": "dist/index.js",
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
+    "setup": "tsx scripts/setup.ts",
     "start": "node dist/index.js",
     "dev": "tsx scripts/dev.ts",
-    "dev:all": "tsx scripts/dev.ts",
+    "dev:tunnel": "tsx scripts/dev.ts --tunnel",
     "dev:api": "tsx watch src/index.ts",
     "dev:web": "npm --prefix web run dev",
     "build": "tsx scripts/build.ts",
-    "build:all": "tsx scripts/build.ts",
     "build:api": "tsx scripts/build.ts --api-only",
     "build:web": "tsx scripts/build.ts --web-only",
     "typecheck": "tsc && npm --prefix web run typecheck",
     "test": "node --import tsx --test tests/*.test.ts",
+    "admin:create": "tsx scripts/create-admin.ts",
     "db:migrate": "node --import tsx node_modules/knex/bin/cli.js migrate:latest --knexfile knexfile.ts",
     "db:rollback": "node --import tsx node_modules/knex/bin/cli.js migrate:rollback --knexfile knexfile.ts",
     "db:status": "node --import tsx node_modules/knex/bin/cli.js migrate:status --knexfile knexfile.ts",
     "db:seed": "node --import tsx node_modules/knex/bin/cli.js seed:run --knexfile knexfile.ts",
-    "web:install": "npm --prefix web install",
-    "web:dev": "npm --prefix web run dev",
-    "web:build": "npm --prefix web run build"
+    "web:install": "npm --prefix web install"
   },
   "dependencies": {
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "express-rate-limit": "^7.5.0",
     "helmet": "^8.0.0",
+    "jose": "^6.3.1",
     "knex": "^3.1.0",
     "mysql2": "^3.14.0",
     "pg": "^8.14.1",
@@ -40,6 +41,7 @@
   "devDependencies": {
     "@types/express": "^4.17.25",
     "@types/node": "^20.19.43",
+    "supabase": "^3.8.0",
     "tsx": "^4.23.16",
     "typescript": "^7.1.2"
   }

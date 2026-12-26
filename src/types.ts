@@ -13,9 +13,14 @@ export interface StorageInfo {
 export type AnyDonationQueue = DonationQueue | DbDonationQueue;
 export type AnyIdempotencyStore = IdempotencyStore | DbIdempotencyStore;
 
+export interface EnqueueOptions {
+  /** Hide the donation from polling for this long while it is pushed to Roblox. */
+  holdMs?: number;
+}
+
 export type DonationStatus = 'queued' | 'in_flight' | 'acknowledged';
 
-export interface DonationLogEntry {
+interface DonationLogEntry {
   kind: 'donation';
   id: string;
   provider: string;

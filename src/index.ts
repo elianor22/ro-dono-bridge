@@ -7,6 +7,7 @@ import type { Knex } from 'knex';
 import { type AppEnv, loadEnv } from './config/env.js';
 import { createDbClient, verifyDbConnection } from './db/client.js';
 import { ensureDatabaseSchema } from './db/schema.js';
+import { createAdminAuthMiddleware } from './middlewares/adminAuth.js';
 import { createAuthMiddleware } from './middlewares/auth.js';
 import { createRateLimiters } from './middlewares/rateLimit.js';
 import {
@@ -15,14 +16,21 @@ import {
   globalErrorHandler,
 } from './middlewares/security.js';
 import { emptyQuerySchema, validateRequest } from './middlewares/validate.js';
-import { createProviderRegistry } from './providers/index.js';
+import { ProviderRegistry } from './providers/index.js';
 import { createAdminRouter } from './routes/admin.js';
 import { createRobloxRouter } from './routes/roblox.js';
 import { createWebhookRouter } from './routes/webhook.js';
 import { DbIdempotencyStore } from './services/dbIdempotency.js';
 import { DbDonationQueue } from './services/dbQueue.js';
 import { IdempotencyStore } from './services/idempotency.js';
+import { createRoleLookup, type LookupRole } from './services/profiles.js';
+import {
+  DbProviderStore,
+  MemoryProviderStore,
+  type ProviderStore,
+} from './services/providerStore.js';
 import { DonationQueue } from './services/queue.js';
+import { createRobloxPublisher, createRobloxSender } from './services/robloxPublisher.js';
 import type { AnyDonationQueue, AnyIdempotencyStore, StorageInfo } from './types.js';
 import { errorMessage } from './utils/errors.js';
 
@@ -32,11 +40,15 @@ const __dirname = path.dirname(__filename);
 export interface CreateAppOptions {
   webDistDir?: string;
   db?: Knex;
+  lookupRole?: LookupRole;
+  robloxApiUrl?: string;
+  providerStore?: ProviderStore;
 }
 
 /**
  * Builds the configured Express application without binding a port.
- * Supports dependency injection (`options.db`) for tests.
+ * Supports dependency injection (`options.db`, `options.lookupRole`, `options.robloxApiUrl`,
+ * `options.providerStore`) for tests.
  */
 export async function createApp(env: AppEnv, options: CreateAppOptions = {}) {
   const app = express();
@@ -88,10 +100,32 @@ export async function createApp(env: AppEnv, options: CreateAppOptions = {}) {
     });
   }
 
-  const providers = createProviderRegistry(env);
+  // Provider secrets live in Supabase Vault, so like profiles they need Supabase Postgres.
+  const providerStore =
+    options.providerStore ??
+    (db && env.DB_RESOLVED_CLIENT === 'pg' ? new DbProviderStore(db) : new MemoryProviderStore());
+  const providers = new ProviderRegistry(providerStore, { maxAgeMs: env.WEBHOOK_MAX_AGE_MS });
   const rateLimiters = createRateLimiters();
   const requireRobloxAuth = createAuthMiddleware(env.ROBLOX_API_KEY);
-  const requireAdminAuth = createAuthMiddleware(env.ADMIN_API_KEY);
+  // Profiles only exist in Supabase Postgres; other storage modes have no admins.
+  const lookupRole: LookupRole =
+    options.lookupRole ??
+    (db && env.DB_RESOLVED_CLIENT === 'pg' ? createRoleLookup(db) : async () => null);
+  const requireAdminAuth = createAdminAuthMiddleware({
+    supabaseUrl: env.SUPABASE_URL,
+    lookupRole,
+  });
+
+  const sendToRoblox =
+    env.ROBLOX_UNIVERSE_ID && env.ROBLOX_OPEN_CLOUD_KEY
+      ? createRobloxSender({
+          universeId: env.ROBLOX_UNIVERSE_ID,
+          apiKey: env.ROBLOX_OPEN_CLOUD_KEY,
+          topic: env.ROBLOX_MESSAGING_TOPIC,
+          baseUrl: options.robloxApiUrl,
+        })
+      : null;
+  const publish = sendToRoblox && createRobloxPublisher(sendToRoblox, queue);
 
   // Public liveness check (rate-limited, strict empty query, no sensitive metadata)
   app.get(
@@ -103,12 +137,27 @@ export async function createApp(env: AppEnv, options: CreateAppOptions = {}) {
     }
   );
 
+  // Links for the public /donate page. Usernames are public; secrets are never part of this.
+  app.get(
+    '/api/donate-links',
+    rateLimiters.publicEndpoint,
+    validateRequest({ query: emptyQuerySchema, errorMessage: 'Unexpected query parameters' }),
+    async (_req, res, next) => {
+      try {
+        res.json({ ok: true, links: await providers.listDonateLinks() });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
   app.use(
     '/api/webhook',
     createWebhookRouter({
       providers,
       idempotency,
       queue,
+      publish,
       rateLimiter: rateLimiters.webhook,
     })
   );
@@ -129,6 +178,7 @@ export async function createApp(env: AppEnv, options: CreateAppOptions = {}) {
       idempotency,
       providers,
       storageInfo,
+      sendToRoblox,
       rateLimiter: rateLimiters.admin,
       authFailureLimiter: rateLimiters.adminAuthFailure,
       requireAuth: requireAdminAuth,
@@ -215,7 +265,7 @@ if (isMainModule()) {
         : 'memory';
 
     console.log(
-      `[ro-dono-bridge] Listening on http://${env.HOST}:${env.PORT} (${env.NODE_ENV}) | Storage: ${storageLabel} | Providers: ${services.providers.listNames().join(', ')}`
+      `[ro-dono-bridge] Listening on http://${env.HOST}:${env.PORT} (${env.NODE_ENV}) | Storage: ${storageLabel} | Roblox: ${env.ROBLOX_UNIVERSE_ID ? 'push + polling' : 'polling'}`
     );
   });
 

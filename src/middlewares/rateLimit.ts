@@ -67,5 +67,3 @@ export function createRateLimiters() {
     }),
   };
 }
-
-export type RateLimiters = ReturnType<typeof createRateLimiters>;

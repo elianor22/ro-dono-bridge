@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ensureWebDependencies } from './lib/webDependencies.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -30,10 +31,7 @@ function buildBackend(): void {
 }
 
 function buildFrontend(): void {
-  if (!fs.existsSync(viteBin)) {
-    console.error('[build:web] Frontend dependencies not found. Run: npm run web:install');
-    process.exit(1);
-  }
+  ensureWebDependencies();
 
   console.log('[build:web] Building Vite + React + Tailwind dashboard...');
   runNode([tscBin, '-p', webDir], rootDir);

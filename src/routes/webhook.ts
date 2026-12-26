@@ -9,6 +9,7 @@ import {
 } from '../middlewares/validate.js';
 import type { NormalizedDonation } from '../providers/base.js';
 import type { ProviderRegistry } from '../providers/index.js';
+import { PUSH_HOLD_MS, type PublishDonation } from '../services/robloxPublisher.js';
 import type { IdempotencyStore } from '../services/idempotency.js';
 import type { AnyDonationQueue, AnyIdempotencyStore } from '../types.js';
 import { AppError, DuplicateDonationError } from '../utils/errors.js';
@@ -23,6 +24,8 @@ export interface WebhookRouterDeps {
   providers: ProviderRegistry;
   idempotency: AnyIdempotencyStore;
   queue: AnyDonationQueue;
+  /** Pushes new donations to live game servers; null when only polling is configured. */
+  publish: PublishDonation | null;
   rateLimiter: RequestHandler;
 }
 
@@ -30,10 +33,12 @@ export function createWebhookRouter({
   providers,
   idempotency,
   queue,
+  publish,
   rateLimiter,
 }: WebhookRouterDeps): Router {
   const router = Router();
   const webhookJsonParser = createWebhookJsonParser();
+  const holdMs = publish ? PUSH_HOLD_MS : 0;
   // Only the in-memory queue needs an external claim; createApp always pairs it with IdempotencyStore.
   const claimStore = queue.handlesIdempotencyAtomically ? null : (idempotency as IdempotencyStore);
 
@@ -54,7 +59,7 @@ export function createWebhookRouter({
     async (req, res, next) => {
       try {
         const params = req.validated.params as z.infer<typeof webhookParamsSchema>;
-        const provider = providers.get(params.provider);
+        const provider = await providers.get(params.provider);
         if (!provider) {
           return next(new AppError(404, 'Unknown donation provider'));
         }
@@ -64,6 +69,11 @@ export function createWebhookRouter({
         } catch (err) {
           await queue.recordRejected(provider.name, 'Invalid webhook signature');
           return next(err);
+        }
+
+        if (provider.isTest(req.body)) {
+          await queue.recordTest(provider.name);
+          return res.status(200).json({ ok: true, status: 'test' });
         }
 
         let donation: NormalizedDonation;
@@ -77,7 +87,7 @@ export function createWebhookRouter({
         if (!claimStore) {
           // Database mode: idempotency claim + queue insert happen in one atomic transaction.
           try {
-            await queue.enqueue(donation);
+            await queue.enqueue(donation, { holdMs });
           } catch (err) {
             if (err instanceof DuplicateDonationError) {
               await queue.recordDuplicate(provider.name);
@@ -101,7 +111,7 @@ export function createWebhookRouter({
           }
 
           try {
-            await queue.enqueue(donation);
+            await queue.enqueue(donation, { holdMs });
           } catch (err) {
             if (err instanceof DuplicateDonationError) {
               await queue.recordDuplicate(provider.name);
@@ -116,6 +126,9 @@ export function createWebhookRouter({
             return next(err);
           }
         }
+
+        // Not awaited: the donation is stored, so the provider should not wait on Roblox.
+        void publish?.(donation);
 
         return res.status(202).json({
           ok: true,

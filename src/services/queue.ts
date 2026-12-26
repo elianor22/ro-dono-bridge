@@ -1,6 +1,7 @@
 import type { NormalizedDonation } from '../providers/base.js';
-import type { AckResult, DonationStatus, LogEntry, QueueStatus } from '../types.js';
+import type { AckResult, DonationStatus, EnqueueOptions, LogEntry, QueueStatus } from '../types.js';
 import { DuplicateDonationError, QueueFullError } from '../utils/errors.js';
+import { playerPatterns } from './playerMatch.js';
 
 export interface DonationQueueOptions {
   maxQueueSize?: number;
@@ -58,7 +59,7 @@ export class DonationQueue {
     }
   }
 
-  enqueue(donation: NormalizedDonation): void {
+  enqueue(donation: NormalizedDonation, { holdMs = 0 }: EnqueueOptions = {}): void {
     if (this.#items.has(donation.id)) {
       throw new DuplicateDonationError(donation.id);
     }
@@ -78,7 +79,7 @@ export class DonationQueue {
 
     this.#items.set(donation.id, {
       donation,
-      leasedUntil: 0,
+      leasedUntil: holdMs > 0 ? Date.now() + holdMs : 0,
       enqueuedAt: Date.now(),
     });
 
@@ -91,23 +92,40 @@ export class DonationQueue {
       amount: donation.amount,
       currency: donation.currency,
       message: donation.message,
-      status: 'queued',
+      status: holdMs > 0 ? 'in_flight' : 'queued',
       timestamp: donation.receivedAt,
       updatedAt: donation.receivedAt,
     });
   }
 
+  /** Ends a lease early so the next poll can deliver the donation. */
+  release(id: string): void {
+    const entry = this.#items.get(id);
+    if (entry) {
+      entry.leasedUntil = 0;
+      this.#updateDonationLogStatus(id, 'queued');
+    }
+  }
+
   /**
-   * Returns up to `limit` unleased (or lease-expired) donations and leases them.
+   * Returns up to `limit` unleased (or lease-expired) donations and leases them, only those
+   * belonging to `players` if given.
    */
-  poll(limit = 10, now = Date.now()): NormalizedDonation[] {
+  poll(limit = 10, now = Date.now(), players?: string[]): NormalizedDonation[] {
     const result: NormalizedDonation[] = [];
+    const patterns = players && playerPatterns(players);
+    const donorName = patterns && new RegExp(patterns.donorName);
+    const message = patterns && new RegExp(patterns.message);
+    const matches = (donation: NormalizedDonation) =>
+      !donorName ||
+      donorName.test(donation.donorName.toLowerCase()) ||
+      message?.test(donation.message.toLowerCase());
 
     for (const entry of this.#items.values()) {
       if (result.length >= limit) {
         break;
       }
-      if (entry.leasedUntil <= now) {
+      if (entry.leasedUntil <= now && matches(entry.donation)) {
         entry.leasedUntil = now + this.#leaseMs;
         result.push(entry.donation);
         this.#updateDonationLogStatus(entry.donation.id, 'in_flight');
@@ -148,6 +166,18 @@ export class DonationQueue {
       status: 'duplicate_blocked',
       timestamp: new Date().toISOString(),
       detail: 'Replay or duplicate transaction blocked',
+    });
+  }
+
+  /** Records an authenticated test notification so the dashboard can confirm the connection. */
+  recordTest(provider: string): void {
+    this.#pushLog({
+      kind: 'security',
+      id: `test:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+      provider,
+      status: 'test_received',
+      timestamp: new Date().toISOString(),
+      detail: 'Test notification received',
     });
   }
 

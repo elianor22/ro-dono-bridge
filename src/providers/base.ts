@@ -1,12 +1,14 @@
 import crypto from 'node:crypto';
 import type { Request } from 'express';
 import { z } from 'zod';
+import { sanitizeDonorName, sanitizeMessage } from '../services/sanitizer.js';
+import { WebhookValidationError } from '../utils/errors.js';
 
 /**
  * Standard normalized donation payload sent to Roblox & admin logs.
  * PII (such as donor email) must NEVER appear in this schema.
  */
-export const NormalizedDonationSchema = z
+const NormalizedDonationSchema = z
   .object({
     id: z.string().min(1).max(160),
     provider: z.string().regex(/^[a-z0-9_-]{1,32}$/),
@@ -21,6 +23,37 @@ export const NormalizedDonationSchema = z
   .strict();
 
 export type NormalizedDonation = z.infer<typeof NormalizedDonationSchema>;
+
+/** Builds the standard payload from untrusted provider values, sanitizing all user text. */
+export function normalizeDonation(
+  provider: string,
+  input: {
+    transactionId: string;
+    donorName: string | null | undefined;
+    amount: number;
+    currency: string;
+    message: string | null | undefined;
+    createdAt: string | null | undefined;
+    now: number;
+  }
+): NormalizedDonation {
+  const createdMs = Date.parse(input.createdAt ?? '');
+  const result = NormalizedDonationSchema.safeParse({
+    id: `${provider}:${input.transactionId}`,
+    provider,
+    transactionId: input.transactionId,
+    donorName: sanitizeDonorName(input.donorName),
+    amount: Math.max(1, Math.round(input.amount)),
+    currency: input.currency,
+    message: sanitizeMessage(input.message),
+    createdAt: new Date(Number.isNaN(createdMs) ? input.now : createdMs).toISOString(),
+    receivedAt: new Date(input.now).toISOString(),
+  });
+  if (!result.success) {
+    throw new WebhookValidationError('Invalid normalized donation payload');
+  }
+  return result.data;
+}
 
 
 /**
@@ -39,6 +72,14 @@ export abstract class BaseProvider {
    * Must throw WebhookAuthError on failure.
    */
   abstract verifySignature(req: Request): void;
+
+  /**
+   * Whether an authenticated body comes from the platform's "send test" button. Tests are logged
+   * but never queued, so they do not show up in the game as donations.
+   */
+  isTest(_body: unknown): boolean {
+    return false;
+  }
 
   /**
    * Validates the webhook body strictly with Zod, sanitizes user strings,

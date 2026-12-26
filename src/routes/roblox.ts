@@ -15,6 +15,12 @@ const DONATION_ID_RE = /^[a-z0-9_-]{1,32}:[^\u0000-\u001F\u007F\s]{1,128}$/;
 const pollQuerySchema = z
   .object({
     limit: strictIntQueryParam(1, 50, 10),
+    // Usernames in the polling server, comma-separated. Only their donations are returned.
+    players: z
+      .string()
+      .regex(/^\w{1,20}(,\w{1,20}){0,99}$/)
+      .transform((players) => players.toLowerCase().split(','))
+      .optional(),
   })
   .strict();
 
@@ -48,8 +54,8 @@ export function createRobloxRouter({
     }),
     async (req, res, next) => {
       try {
-        const { limit } = req.validated.query as z.infer<typeof pollQuerySchema>;
-        const donations = await queue.poll(limit);
+        const { limit, players } = req.validated.query as z.infer<typeof pollQuerySchema>;
+        const donations = await queue.poll(limit, Date.now(), players);
         return res.json({
           ok: true,
           count: donations.length,
