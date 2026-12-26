@@ -1,11 +1,11 @@
+import type { Knex } from 'knex';
+
 /**
  * Initial schema for ro-dono-bridge.
  * Compatible with both PostgreSQL (including Supabase) and MySQL 8+.
  * All indexed VARCHAR columns stay within MySQL InnoDB utf8mb4 768-byte index limits.
- *
- * @param {import('knex').Knex} knex
  */
-export async function up(knex) {
+export async function up(knex: Knex): Promise<void> {
   const hasDonations = await knex.schema.hasTable('donations');
   if (!hasDonations) {
     await knex.schema.createTable('donations', (table) => {
@@ -57,10 +57,7 @@ export async function up(knex) {
   }
 }
 
-/**
- * @param {import('knex').Knex} knex
- */
-export async function down(knex) {
+export async function down(knex: Knex): Promise<void> {
   await knex.schema.dropTableIfExists('security_logs');
   await knex.schema.dropTableIfExists('idempotency_keys');
   await knex.schema.dropTableIfExists('donations');

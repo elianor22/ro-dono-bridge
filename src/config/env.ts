@@ -1,10 +1,13 @@
 import 'dotenv/config';
 import { z } from 'zod';
+import type { DbDialect } from '../types.js';
+
+type RawEnv = Record<string, string | undefined>;
 
 const PLACEHOLDER_PREFIXES = ['replace_with_', 'changeme', 'example_', 'your_'];
 const DB_PLACEHOLDER_MARKERS = ['your_project_ref', 'your_db_password', 'replace_with_'];
 
-function isNonPlaceholderSecret(value) {
+function isNonPlaceholderSecret(value: string): boolean {
   const lower = value.toLowerCase();
   if (PLACEHOLDER_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
     return false;
@@ -15,7 +18,7 @@ function isNonPlaceholderSecret(value) {
   return true;
 }
 
-const secretSchema = (name, minLength = 32) =>
+const secretSchema = (name: string, minLength = 32) =>
   z
     .string({
       error: (iss) => (iss.input === undefined ? `${name} is required` : `${name} must be a string`),
@@ -24,7 +27,7 @@ const secretSchema = (name, minLength = 32) =>
     .min(minLength, `${name} must be at least ${minLength} characters`)
     .refine(isNonPlaceholderSecret, `${name} must not use a placeholder or low-entropy value`);
 
-const booleanStringSchema = (defaultVal) =>
+const booleanStringSchema = (defaultVal: boolean) =>
   z
     .enum(['true', 'false'])
     .default(defaultVal ? 'true' : 'false')
@@ -39,7 +42,7 @@ const corsOriginsSchema = z
       .map((item) => item.trim())
       .filter(Boolean);
 
-    const origins = [];
+    const origins: string[] = [];
     for (const part of parts) {
       if (part === '*') {
         ctx.addIssue({
@@ -65,7 +68,7 @@ const corsOriginsSchema = z
     return origins;
   });
 
-function inferDbClientFromUrl(rawUrl) {
+function inferDbClientFromUrl(rawUrl: string): DbDialect | null {
   const parsed = new URL(rawUrl);
   if (parsed.protocol === 'postgres:' || parsed.protocol === 'postgresql:') {
     return 'pg';
@@ -88,7 +91,9 @@ const dbFields = {
   DB_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(30),
 };
 
-function validateDbConfig(data, ctx, forceDatabaseMode = false) {
+type DbFields = z.output<z.ZodObject<typeof dbFields>>;
+
+function validateDbConfig(data: DbFields, ctx: z.RefinementCtx, forceDatabaseMode = false): void {
   const effectiveMode = forceDatabaseMode
     ? 'database'
     : data.STORAGE_MODE || (data.DATABASE_URL ? 'database' : 'memory');
@@ -116,7 +121,7 @@ function validateDbConfig(data, ctx, forceDatabaseMode = false) {
     return;
   }
 
-  let inferredClient = null;
+  let inferredClient: DbDialect | null = null;
   try {
     inferredClient = inferDbClientFromUrl(data.DATABASE_URL);
   } catch {
@@ -184,7 +189,11 @@ const envSchema = z
     validateDbConfig(data, ctx, false);
   });
 
-function formatAndHandleError(error, exitOnError) {
+interface LoadEnvOptions {
+  exitOnError?: boolean;
+}
+
+function formatAndHandleError(error: z.ZodError, exitOnError: boolean): never {
   const issues = error.issues.map(
     (issue) => ` - ${issue.path.join('.') || 'env'}: ${issue.message}`
   );
@@ -198,11 +207,11 @@ function formatAndHandleError(error, exitOnError) {
 /**
  * Validates database-only environment variables (least-privilege for Knex migrations/seeds).
  * Does not require API keys or webhook secrets.
- *
- * @param {Record<string, string | undefined>} [rawEnv]
- * @param {{ exitOnError?: boolean }} [options]
  */
-export function loadDbEnv(rawEnv = process.env, { exitOnError = false } = {}) {
+export function loadDbEnv(
+  rawEnv: RawEnv = process.env,
+  { exitOnError = false }: LoadEnvOptions = {}
+) {
   const result = dbOnlyEnvSchema.safeParse(rawEnv);
   if (!result.success) {
     formatAndHandleError(result.error, exitOnError);
@@ -214,7 +223,7 @@ export function loadDbEnv(rawEnv = process.env, { exitOnError = false } = {}) {
 
   return Object.freeze({
     ...data,
-    STORAGE_MODE: 'database',
+    STORAGE_MODE: 'database' as const,
     DB_RESOLVED_CLIENT: resolvedDbClient,
   });
 }
@@ -222,11 +231,11 @@ export function loadDbEnv(rawEnv = process.env, { exitOnError = false } = {}) {
 /**
  * Validates full application environment variables fail-closed.
  * Never logs secret values (including DATABASE_URL credentials) on failure.
- *
- * @param {Record<string, string | undefined>} [rawEnv]
- * @param {{ exitOnError?: boolean }} [options]
  */
-export function loadEnv(rawEnv = process.env, { exitOnError = false } = {}) {
+export function loadEnv(
+  rawEnv: RawEnv = process.env,
+  { exitOnError = false }: LoadEnvOptions = {}
+) {
   const result = envSchema.safeParse(rawEnv);
 
   if (!result.success) {
@@ -248,3 +257,6 @@ export function loadEnv(rawEnv = process.env, { exitOnError = false } = {}) {
     DB_RESOLVED_CLIENT: resolvedDbClient,
   });
 }
+
+export type DbEnv = ReturnType<typeof loadDbEnv>;
+export type AppEnv = ReturnType<typeof loadEnv>;

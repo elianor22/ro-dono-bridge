@@ -1,5 +1,6 @@
+import type { Request } from 'express';
 import { z } from 'zod';
-import { BaseProvider, NormalizedDonationSchema } from './base.js';
+import { BaseProvider, type NormalizedDonation, NormalizedDonationSchema } from './base.js';
 import { sanitizeDonorName, sanitizeMessage } from '../services/sanitizer.js';
 import { WebhookAuthError, WebhookValidationError } from '../utils/errors.js';
 
@@ -32,16 +33,20 @@ const saweriaPayloadSchema = z
   })
   .strict();
 
-export class SaweriaProvider extends BaseProvider {
-  #secret;
-  #maxAgeMs;
-  #maxFutureMs;
+export interface SaweriaProviderOptions {
+  maxAgeMs?: number;
+  maxFutureMs?: number;
+}
 
-  /**
-   * @param {string} webhookSecret
-   * @param {{ maxAgeMs?: number, maxFutureMs?: number }} [options]
-   */
-  constructor(webhookSecret, { maxAgeMs = 3_600_000, maxFutureMs = 300_000 } = {}) {
+export class SaweriaProvider extends BaseProvider {
+  readonly #secret: string;
+  readonly #maxAgeMs: number;
+  readonly #maxFutureMs: number;
+
+  constructor(
+    webhookSecret: string,
+    { maxAgeMs = 3_600_000, maxFutureMs = 300_000 }: SaweriaProviderOptions = {}
+  ) {
     super('saweria');
     this.#secret = webhookSecret;
     this.#maxAgeMs = maxAgeMs;
@@ -50,10 +55,8 @@ export class SaweriaProvider extends BaseProvider {
 
   /**
    * Verifies Saweria's HMAC-SHA256 signature header against the raw request body.
-   *
-   * @param {import('express').Request} req
    */
-  verifySignature(req) {
+  verifySignature(req: Request): void {
     const signature = req.get('saweria-callback-signature');
 
     if (!BaseProvider.verifyHmacSha256Hex(req.rawBody, this.#secret, signature)) {
@@ -63,11 +66,8 @@ export class SaweriaProvider extends BaseProvider {
 
   /**
    * Strictly validates, enforces timestamp freshness, and normalizes a Saweria webhook payload.
-   *
-   * @param {unknown} body
-   * @param {number} [now]
    */
-  parseAndValidate(body, now = Date.now()) {
+  parseAndValidate(body: unknown, now = Date.now()): NormalizedDonation {
     const parsed = saweriaPayloadSchema.safeParse(body);
     if (!parsed.success) {
       throw new WebhookValidationError('Invalid Saweria webhook payload');

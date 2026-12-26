@@ -1,8 +1,46 @@
 import crypto from 'node:crypto';
-import { DuplicateDonationError, QueueFullError } from '../utils/errors.js';
+import type { Knex } from 'knex';
+import type { NormalizedDonation } from '../providers/base.js';
+import type { AckResult, DonationStatus, LogEntry, QueueStatus, SecurityLogEntry } from '../types.js';
+import { DuplicateDonationError, errorMessage, QueueFullError } from '../utils/errors.js';
 
-function isUniqueConstraintError(err) {
-  return err?.code === '23505' || err?.code === 'ER_DUP_ENTRY' || err?.errno === 1062;
+/** `donations` row. BIGINT columns arrive as strings from pg, so always pass them through Number(). */
+interface DonationRow {
+  id: string;
+  provider: string;
+  transaction_id: string;
+  donor_name: string;
+  amount: number | string;
+  currency: string;
+  message: string;
+  status: DonationStatus;
+  leased_until: number | string;
+  created_at: string;
+  received_at: string;
+  updated_at: string;
+}
+
+interface SecurityLogRow {
+  id: string;
+  kind: 'security';
+  provider: string;
+  status: string;
+  detail: string;
+  created_at: string;
+  created_at_ms: number | string;
+}
+
+export interface DbDonationQueueOptions {
+  maxQueueSize?: number;
+  leaseMs?: number;
+  retentionDays?: number;
+  idempotencyTtlMs?: number;
+  maxMemoryAlerts?: number;
+}
+
+function isUniqueConstraintError(err: unknown): boolean {
+  const dbErr = err as { code?: unknown; errno?: unknown } | null | undefined;
+  return dbErr?.code === '23505' || dbErr?.code === 'ER_DUP_ENTRY' || dbErr?.errno === 1062;
 }
 
 /**
@@ -15,40 +53,30 @@ function isUniqueConstraintError(err) {
  * - Unauthenticated/pre-auth rejections NEVER write to DB (bounded in-memory ring buffer only).
  */
 export class DbDonationQueue {
-  #db;
-  #maxQueueSize;
-  #leaseMs;
-  #retentionMs;
-  #idempotencyTtlMs;
-  #maxMemoryAlerts;
-  #startedAt = Date.now();
-  #preAuthAlerts = [];
+  readonly #db: Knex;
+  readonly #maxQueueSize: number;
+  readonly #leaseMs: number;
+  readonly #retentionMs: number;
+  readonly #idempotencyTtlMs: number;
+  readonly #maxMemoryAlerts: number;
+  readonly #startedAt = Date.now();
+  readonly #preAuthAlerts: SecurityLogEntry[] = [];
   #preAuthRejectedCount = 0;
 
   /**
    * Indicates enqueue() performs atomic idempotency claim + insert inside one transaction.
    */
-  handlesIdempotencyAtomically = true;
+  readonly handlesIdempotencyAtomically = true;
 
-  /**
-   * @param {import('knex').Knex} db
-   * @param {{
-   *   maxQueueSize?: number,
-   *   leaseMs?: number,
-   *   retentionDays?: number,
-   *   idempotencyTtlMs?: number,
-   *   maxMemoryAlerts?: number
-   * }} [options]
-   */
   constructor(
-    db,
+    db: Knex,
     {
       maxQueueSize = 2000,
       leaseMs = 30_000,
       retentionDays = 30,
       idempotencyTtlMs = 86_400_000,
       maxMemoryAlerts = 200,
-    } = {}
+    }: DbDonationQueueOptions = {}
   ) {
     this.#db = db;
     this.#maxQueueSize = maxQueueSize;
@@ -58,7 +86,7 @@ export class DbDonationQueue {
     this.#maxMemoryAlerts = maxMemoryAlerts;
   }
 
-  #pushPreAuthAlert(provider, status, detail) {
+  #pushPreAuthAlert(provider: string, status: string, detail: string): void {
     const now = Date.now();
     this.#preAuthAlerts.unshift({
       kind: 'security',
@@ -74,7 +102,11 @@ export class DbDonationQueue {
     }
   }
 
-  async #insertAuthenticatedSecurityLog(provider, status, detail) {
+  async #insertAuthenticatedSecurityLog(
+    provider: string,
+    status: string,
+    detail: string
+  ): Promise<void> {
     try {
       const now = Date.now();
       await this.#db('security_logs').insert({
@@ -87,18 +119,15 @@ export class DbDonationQueue {
         created_at_ms: now,
       });
     } catch (err) {
-      console.error('[DB Security Log Error]', err?.message || err);
+      console.error('[DB Security Log Error]', errorMessage(err));
     }
   }
 
   /**
    * Atomically claims the idempotency key and enqueues the donation in a single transaction.
    * Rolls back completely if the queue is full so transient 503s remain retryable.
-   *
-   * @param {import('../providers/base.js').NormalizedDonation} donation
-   * @param {number} [now]
    */
-  async enqueue(donation, now = Date.now()) {
+  async enqueue(donation: NormalizedDonation, now = Date.now()): Promise<void> {
     try {
       await this.#db.transaction(async (trx) => {
         // 1. Atomic idempotency claim (prevents TOCTOU race across replicas)
@@ -172,16 +201,13 @@ export class DbDonationQueue {
   /**
    * Atomically leases up to `limit` pending or lease-expired donations for Roblox.
    * Uses `FOR UPDATE SKIP LOCKED` so concurrent game servers never block or double-deliver.
-   *
-   * @param {number} [limit]
-   * @param {number} [now]
    */
-  async poll(limit = 10, now = Date.now()) {
+  async poll(limit = 10, now = Date.now()): Promise<NormalizedDonation[]> {
     const leasedUntil = now + this.#leaseMs;
     const nowIso = new Date(now).toISOString();
 
     return this.#db.transaction(async (trx) => {
-      const rows = await trx('donations')
+      const rows = await trx<DonationRow>('donations')
         .select(
           'id',
           'provider',
@@ -228,15 +254,13 @@ export class DbDonationQueue {
   /**
    * Acknowledges donations processed by Roblox with deterministic row lock ordering
    * to prevent deadlocks and poll/ack races.
-   *
-   * @param {string[]} ids
    */
-  async ack(ids) {
+  async ack(ids: string[]): Promise<AckResult> {
     const uniqueSortedIds = Array.from(new Set(ids)).sort();
     const nowIso = new Date().toISOString();
 
     return this.#db.transaction(async (trx) => {
-      const existing = await trx('donations')
+      const existing = await trx<DonationRow>('donations')
         .select('id')
         .whereIn('id', uniqueSortedIds)
         .andWhereNot('status', 'acknowledged')
@@ -262,7 +286,7 @@ export class DbDonationQueue {
   /**
    * Records a cryptographically verified duplicate/replay attempt.
    */
-  async recordDuplicate(provider) {
+  async recordDuplicate(provider: string): Promise<void> {
     await this.#insertAuthenticatedSecurityLog(
       provider,
       'duplicate_blocked',
@@ -274,12 +298,12 @@ export class DbDonationQueue {
    * Records pre-auth / unauthenticated webhook rejections strictly in memory
    * so spoofed floods can NEVER amplify writes or exhaust DB storage.
    */
-  recordRejected(provider, detail = 'Rejected invalid webhook') {
+  recordRejected(provider: string, detail = 'Rejected invalid webhook'): void {
     this.#preAuthRejectedCount += 1;
     this.#pushPreAuthAlert(provider, 'rejected', detail);
   }
 
-  async cleanupExpired(now = Date.now()) {
+  async cleanupExpired(now = Date.now()): Promise<void> {
     const cutoffMs = now - this.#retentionMs;
     const cutoffIso = new Date(cutoffMs).toISOString();
 
@@ -291,7 +315,7 @@ export class DbDonationQueue {
     await this.#db('security_logs').where('created_at_ms', '<', cutoffMs).del();
   }
 
-  async getStatus(now = Date.now()) {
+  async getStatus(now = Date.now()): Promise<QueueStatus> {
     const [pendingRow, inFlightRow, ackRow, dupRow, rejRow] = await Promise.all([
       this.#db('donations')
         .whereIn('status', ['queued', 'in_flight'])
@@ -334,9 +358,9 @@ export class DbDonationQueue {
     };
   }
 
-  async getLogs(limit = 50) {
+  async getLogs(limit = 50): Promise<LogEntry[]> {
     const [donations, securityEvents] = await Promise.all([
-      this.#db('donations')
+      this.#db<DonationRow>('donations')
         .select(
           'id',
           'provider',
@@ -350,15 +374,15 @@ export class DbDonationQueue {
         )
         .orderBy('updated_at', 'desc')
         .limit(limit),
-      this.#db('security_logs')
+      this.#db<SecurityLogRow>('security_logs')
         .select('id', 'kind', 'provider', 'status', 'detail', 'created_at')
         .orderBy('created_at_ms', 'desc')
         .limit(limit),
     ]);
 
-    const merged = [
+    const merged: LogEntry[] = [
       ...donations.map((row) => ({
-        kind: 'donation',
+        kind: 'donation' as const,
         id: row.id,
         provider: row.provider,
         donorName: row.donor_name,
@@ -370,7 +394,7 @@ export class DbDonationQueue {
         updatedAt: row.updated_at,
       })),
       ...securityEvents.map((row) => ({
-        kind: 'security',
+        kind: 'security' as const,
         id: row.id,
         provider: row.provider,
         status: row.status,

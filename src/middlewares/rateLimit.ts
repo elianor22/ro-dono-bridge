@@ -1,6 +1,18 @@
 import rateLimit from 'express-rate-limit';
 
-function createLimiter({ windowMs, max, message, skipSuccessfulRequests = false }) {
+interface LimiterOptions {
+  windowMs: number;
+  max: number;
+  message: string;
+  skipSuccessfulRequests?: boolean;
+}
+
+function createLimiter({
+  windowMs,
+  max,
+  message,
+  skipSuccessfulRequests = false,
+}: LimiterOptions) {
   return rateLimit({
     windowMs,
     max,
@@ -55,3 +67,5 @@ export function createRateLimiters() {
     }),
   };
 }
+
+export type RateLimiters = ReturnType<typeof createRateLimiters>;

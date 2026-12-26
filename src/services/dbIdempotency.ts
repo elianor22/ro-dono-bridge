@@ -1,23 +1,23 @@
+import type { Knex } from 'knex';
+import type { IdempotencyStats } from '../types.js';
+import type { IdempotencyStoreOptions } from './idempotency.js';
+
 /**
  * Database-backed anti-replay idempotency store compatible with PostgreSQL (Supabase) and MySQL.
  * Atomic webhook claim + enqueue is executed inside DbDonationQueue.enqueue() in a single transaction.
  */
 export class DbIdempotencyStore {
-  #db;
-  #ttlMs;
-  #maxSize;
+  readonly #db: Knex;
+  readonly #ttlMs: number;
+  readonly #maxSize: number;
 
-  /**
-   * @param {import('knex').Knex} db
-   * @param {{ ttlMs?: number, maxSize?: number }} [options]
-   */
-  constructor(db, { ttlMs = 86_400_000, maxSize = 5000 } = {}) {
+  constructor(db: Knex, { ttlMs = 86_400_000, maxSize = 5000 }: IdempotencyStoreOptions = {}) {
     this.#db = db;
     this.#ttlMs = ttlMs;
     this.#maxSize = maxSize;
   }
 
-  async has(key, now = Date.now()) {
+  async has(key: string, now = Date.now()): Promise<boolean> {
     const row = await this.#db('idempotency_keys')
       .select('expires_at')
       .where({ id: key })
@@ -35,7 +35,7 @@ export class DbIdempotencyStore {
     return true;
   }
 
-  async mark(key, now = Date.now()) {
+  async mark(key: string, now = Date.now()): Promise<void> {
     const [provider = 'unknown'] = key.split(':');
     const expiresAt = now + this.#ttlMs;
 
@@ -53,14 +53,14 @@ export class DbIdempotencyStore {
       });
   }
 
-  async remove(key) {
+  async remove(key: string): Promise<void> {
     await this.#db('idempotency_keys').where({ id: key }).del();
   }
 
   /**
    * Removes expired idempotency rows and enforces the configured `maxSize` bound.
    */
-  async cleanupExpired(now = Date.now()) {
+  async cleanupExpired(now = Date.now()): Promise<void> {
     await this.#db('idempotency_keys').where('expires_at', '<=', now).del();
 
     const countRow = await this.#db('idempotency_keys').count('* as total').first();
@@ -83,7 +83,7 @@ export class DbIdempotencyStore {
     }
   }
 
-  async stats(now = Date.now()) {
+  async stats(now = Date.now()): Promise<IdempotencyStats> {
     const result = await this.#db('idempotency_keys')
       .where('expires_at', '>', now)
       .count('* as total')

@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { type ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +7,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 const webDir = path.resolve(rootDir, 'web');
+const tsxCli = path.resolve(rootDir, 'node_modules', 'tsx', 'dist', 'cli.mjs');
 const viteBin = path.resolve(webDir, 'node_modules', 'vite', 'bin', 'vite.js');
 
 if (!fs.existsSync(viteBin)) {
@@ -14,13 +15,17 @@ if (!fs.existsSync(viteBin)) {
   process.exit(1);
 }
 
-const children = [];
+const children: ChildProcess[] = [];
 let shuttingDown = false;
 
-function pipeWithPrefix(stream, prefix, target) {
+function pipeWithPrefix(
+  stream: NodeJS.ReadableStream,
+  prefix: string,
+  target: NodeJS.WritableStream
+): void {
   let buffer = '';
   stream.setEncoding('utf8');
-  stream.on('data', (chunk) => {
+  stream.on('data', (chunk: string) => {
     buffer += chunk;
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? '';
@@ -35,7 +40,7 @@ function pipeWithPrefix(stream, prefix, target) {
   });
 }
 
-function stopAll(exitCode = 0) {
+function stopAll(exitCode = 0): void {
   if (shuttingDown) return;
   shuttingDown = true;
 
@@ -55,7 +60,7 @@ function stopAll(exitCode = 0) {
   }, 1500).unref();
 }
 
-function startProcess(label, args, cwd) {
+function startProcess(label: string, args: string[], cwd: string): ChildProcess {
   const child = spawn(process.execPath, args, {
     cwd,
     env: process.env,
@@ -76,9 +81,9 @@ function startProcess(label, args, cwd) {
   return child;
 }
 
-console.log('[dev] Starting backend (node --watch) and frontend (vite dev)...');
+console.log('[dev] Starting backend (tsx watch) and frontend (vite dev)...');
 
-startProcess('api', ['--watch', path.resolve(rootDir, 'src', 'index.js')], rootDir);
+startProcess('api', [tsxCli, 'watch', path.resolve(rootDir, 'src', 'index.ts')], rootDir);
 startProcess('web', [viteBin], webDir);
 
 process.on('SIGINT', () => stopAll(0));

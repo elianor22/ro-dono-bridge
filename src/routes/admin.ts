@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type RequestHandler } from 'express';
 import { z } from 'zod';
 import { noStoreCache } from '../middlewares/security.js';
 import {
@@ -6,6 +6,8 @@ import {
   strictIntQueryParam,
   validateRequest,
 } from '../middlewares/validate.js';
+import type { ProviderRegistry } from '../providers/index.js';
+import type { AnyDonationQueue, AnyIdempotencyStore, StorageInfo } from '../types.js';
 
 const logsQuerySchema = z
   .object({
@@ -19,17 +21,16 @@ const overviewQuerySchema = z
   })
   .strict();
 
-/**
- * @param {{
- *   queue: import('../services/queue.js').DonationQueue | import('../services/dbQueue.js').DbDonationQueue,
- *   idempotency: import('../services/idempotency.js').IdempotencyStore | import('../services/dbIdempotency.js').DbIdempotencyStore,
- *   providers: ReturnType<import('../providers/index.js').createProviderRegistry>,
- *   storageInfo: { mode: string, dialect: string | null },
- *   rateLimiter: import('express').RequestHandler,
- *   authFailureLimiter: import('express').RequestHandler,
- *   requireAuth: import('express').RequestHandler
- * }} deps
- */
+export interface AdminRouterDeps {
+  queue: AnyDonationQueue;
+  idempotency: AnyIdempotencyStore;
+  providers: ProviderRegistry;
+  storageInfo: StorageInfo;
+  rateLimiter: RequestHandler;
+  authFailureLimiter: RequestHandler;
+  requireAuth: RequestHandler;
+}
+
 export function createAdminRouter({
   queue,
   idempotency,
@@ -38,7 +39,7 @@ export function createAdminRouter({
   rateLimiter,
   authFailureLimiter,
   requireAuth,
-}) {
+}: AdminRouterDeps): Router {
   const router = Router();
 
   router.use(noStoreCache, rateLimiter, authFailureLimiter, requireAuth);
@@ -55,10 +56,11 @@ export function createAdminRouter({
     }),
     async (req, res, next) => {
       try {
+        const { limit } = req.validated.query as z.infer<typeof overviewQuerySchema>;
         const [idempotencyStats, queueStatus, logs] = await Promise.all([
           idempotency.stats(),
           queue.getStatus(),
-          queue.getLogs(req.validated.query.limit),
+          queue.getLogs(limit),
         ]);
 
         return res.json({
@@ -111,7 +113,8 @@ export function createAdminRouter({
     }),
     async (req, res, next) => {
       try {
-        const logs = await queue.getLogs(req.validated.query.limit);
+        const { limit } = req.validated.query as z.infer<typeof logsQuerySchema>;
+        const logs = await queue.getLogs(limit);
         return res.json({
           ok: true,
           logs,

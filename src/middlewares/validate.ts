@@ -1,4 +1,6 @@
+import type { RequestHandler } from 'express';
 import { z } from 'zod';
+import type { ValidatedInput } from '../types.js';
 import { AppError } from '../utils/errors.js';
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -13,25 +15,17 @@ export const emptyQuerySchema = z.object({}).strict();
 /**
  * Strict integer query-parameter schema that rejects HTTP Parameter Pollution arrays,
  * empty strings, hex ("0x10"), scientific notation ("1e2"), whitespace, and floats.
- *
- * @param {number} min
- * @param {number} max
- * @param {number} defaultValue
  */
-export function strictIntQueryParam(min, max, defaultValue) {
+export function strictIntQueryParam(min: number, max: number, defaultValue: number) {
   return z
-    .union([
-      z.undefined(),
-      z
-        .string()
-        .regex(/^\d{1,6}$/, 'Must be a plain base-10 integer')
-        .transform((val) => Number.parseInt(val, 10))
-        .refine((num) => num >= min && num <= max, `Must be between ${min} and ${max}`),
-    ])
-    .transform((val) => (val === undefined ? defaultValue : val));
+    .string()
+    .regex(/^\d{1,6}$/, 'Must be a plain base-10 integer')
+    .transform((val) => Number.parseInt(val, 10))
+    .refine((num) => num >= min && num <= max, `Must be between ${min} and ${max}`)
+    .default(defaultValue);
 }
 
-function inspectJsonSafety(value, state, depth = 0) {
+function inspectJsonSafety(value: unknown, state: { keyCount: number }, depth = 0): void {
   if (depth > MAX_JSON_DEPTH) {
     throw new AppError(400, 'Request payload exceeds maximum nesting depth');
   }
@@ -60,24 +54,24 @@ function inspectJsonSafety(value, state, depth = 0) {
     if (FORBIDDEN_KEYS.has(key)) {
       throw new AppError(400, 'Forbidden key in request payload');
     }
-    inspectJsonSafety(value[key], state, depth + 1);
+    inspectJsonSafety((value as Record<string, unknown>)[key], state, depth + 1);
   }
 }
 
 /**
  * Rejects requests whose Content-Type is not strictly application/json.
  */
-export function requireJsonContentType(req, _res, next) {
+export const requireJsonContentType: RequestHandler = (req, _res, next) => {
   if (!req.is('application/json')) {
     return next(new AppError(415, 'Content-Type must be application/json'));
   }
   return next();
-}
+};
 
 /**
  * Rejects prototype-pollution keys and overly nested JSON structures before schema validation.
  */
-export function guardJsonPayload(req, _res, next) {
+export const guardJsonPayload: RequestHandler = (req, _res, next) => {
   if (req.body === undefined) {
     return next();
   }
@@ -92,28 +86,28 @@ export function guardJsonPayload(req, _res, next) {
   }
 
   return next();
+};
+
+export interface RequestSchemas {
+  params?: z.ZodType;
+  query?: z.ZodType;
+  body?: z.ZodType;
+  errorMessage?: string;
 }
 
 /**
  * Zero-trust request validator middleware.
  * Validates params, query, and body with strict Zod schemas and attaches the
  * validated, normalized output to `req.validated` so handlers never read raw inputs.
- *
- * @param {{
- *   params?: import('zod').ZodTypeAny,
- *   query?: import('zod').ZodTypeAny,
- *   body?: import('zod').ZodTypeAny,
- *   errorMessage?: string
- * }} schemas
  */
 export function validateRequest({
   params,
   query,
   body,
   errorMessage = 'Invalid request input',
-}) {
+}: RequestSchemas): RequestHandler {
   return function validateMiddleware(req, _res, next) {
-    const validated = {};
+    const validated: ValidatedInput = {};
 
     if (params) {
       const parsed = params.safeParse(req.params);

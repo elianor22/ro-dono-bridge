@@ -2,8 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
+import type { Knex } from 'knex';
 
-import { loadEnv } from './config/env.js';
+import { type AppEnv, loadEnv } from './config/env.js';
 import { createDbClient, verifyDbConnection } from './db/client.js';
 import { ensureDatabaseSchema } from './db/schema.js';
 import { createAuthMiddleware } from './middlewares/auth.js';
@@ -22,27 +23,31 @@ import { DbIdempotencyStore } from './services/dbIdempotency.js';
 import { DbDonationQueue } from './services/dbQueue.js';
 import { IdempotencyStore } from './services/idempotency.js';
 import { DonationQueue } from './services/queue.js';
+import type { AnyDonationQueue, AnyIdempotencyStore, StorageInfo } from './types.js';
+import { errorMessage } from './utils/errors.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+export interface CreateAppOptions {
+  webDistDir?: string;
+  db?: Knex;
+}
+
 /**
  * Builds the configured Express application without binding a port.
  * Supports dependency injection (`options.db`) for tests.
- *
- * @param {ReturnType<typeof loadEnv>} env
- * @param {{ webDistDir?: string, db?: import('knex').Knex }} [options]
  */
-export async function createApp(env, options = {}) {
+export async function createApp(env: AppEnv, options: CreateAppOptions = {}) {
   const app = express();
 
   applySecurityMiddlewares(app, env);
 
-  let db = options.db || null;
-  let idempotency;
-  let queue;
+  let db: Knex | null = options.db || null;
+  let idempotency: AnyIdempotencyStore;
+  let queue: AnyDonationQueue;
 
-  const storageInfo = {
+  const storageInfo: StorageInfo = {
     mode: env.STORAGE_MODE,
     dialect: env.DB_RESOLVED_CLIENT,
   };
@@ -167,7 +172,7 @@ export async function createApp(env, options = {}) {
   };
 }
 
-function isMainModule() {
+function isMainModule(): boolean {
   if (!process.argv[1]) {
     return false;
   }
@@ -177,29 +182,27 @@ function isMainModule() {
 if (isMainModule()) {
   const env = loadEnv(process.env, { exitOnError: true });
 
-  let appInstance;
+  let appInstance: Awaited<ReturnType<typeof createApp>>;
   try {
     appInstance = await createApp(env);
   } catch (err) {
-    console.error('[Startup Error] Failed to initialize application:', err?.message || err);
+    console.error('[Startup Error] Failed to initialize application:', errorMessage(err));
     process.exit(1);
   }
 
   const { app, services } = appInstance;
 
   // Periodic cleanup of expired retention rows and idempotency keys
-  let cleanupTimer = null;
+  let cleanupTimer: NodeJS.Timeout | null = null;
   if (env.STORAGE_MODE === 'database') {
     cleanupTimer = setInterval(async () => {
       try {
-        if (typeof services.queue.cleanupExpired === 'function') {
+        if ('cleanupExpired' in services.queue) {
           await services.queue.cleanupExpired();
         }
-        if (typeof services.idempotency.cleanupExpired === 'function') {
-          await services.idempotency.cleanupExpired();
-        }
+        await services.idempotency.cleanupExpired();
       } catch (err) {
-        console.error('[Cleanup Error]', err?.message || err);
+        console.error('[Cleanup Error]', errorMessage(err));
       }
     }, 60 * 60 * 1000);
     cleanupTimer.unref();
@@ -216,7 +219,7 @@ if (isMainModule()) {
     );
   });
 
-  const shutdown = (signal) => {
+  const shutdown = (signal: NodeJS.Signals) => {
     console.log(`[ro-dono-bridge] Received ${signal}, shutting down gracefully...`);
     if (cleanupTimer) {
       clearInterval(cleanupTimer);

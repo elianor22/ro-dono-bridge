@@ -1,14 +1,69 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type FormEvent,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+
+type LogKind = 'donation' | 'security';
+type LogFilter = 'all' | LogKind;
+
+interface LogEntry {
+  kind: LogKind;
+  id: string;
+  provider: string;
+  donorName: string;
+  amount: number;
+  currency: string;
+  message: string;
+  detail: string;
+  status: string;
+  timestamp: string;
+  updatedAt: string;
+}
+
+/** Mirrors `status` in the GET /api/admin/overview response. */
+interface OverviewStatus {
+  storage?: { mode: 'database' | 'memory'; dialect: 'pg' | 'mysql2' | null };
+  providers?: string[];
+  idempotency?: { size: number; maxSize: number; ttlMs: number };
+  uptimeSeconds?: number;
+  queue?: {
+    total: number;
+    pending: number;
+    inFlight: number;
+    maxQueueSize: number;
+    leaseMs: number;
+  };
+  counters?: {
+    totalReceived: number;
+    totalAcknowledged: number;
+    totalDuplicates: number;
+    totalRejected: number;
+  };
+}
+
+interface Overview {
+  status: OverviewStatus | null;
+  logs: LogEntry[];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object';
+}
 
 const SESSION_KEY = 'ro_dono_admin_key';
 const POLL_INTERVAL_MS = 10_000;
 const API_KEY_RE = /^[\x21-\x7E]{32,512}$/;
 
-function isValidApiKey(value) {
+function isValidApiKey(value: unknown): value is string {
   return typeof value === 'string' && API_KEY_RE.test(value);
 }
 
-function readStoredToken() {
+function readStoredToken(): string {
   try {
     const raw = sessionStorage.getItem(SESSION_KEY) || '';
     if (isValidApiKey(raw)) return raw;
@@ -19,18 +74,19 @@ function readStoredToken() {
   }
 }
 
-function parseOverviewPayload(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+function parseOverviewPayload(raw: unknown): Overview | null {
+  if (!isRecord(raw) || Array.isArray(raw)) {
     return null;
   }
 
-  const rawStatus = raw.status && typeof raw.status === 'object' ? raw.status : null;
-  const rawLogs = Array.isArray(raw.logs) ? raw.logs : [];
+  const rawStatus = isRecord(raw.status) ? (raw.status as OverviewStatus) : null;
+  const rawLogs: unknown[] = Array.isArray(raw.logs) ? raw.logs : [];
 
   const safeLogs = rawLogs
-    .filter((item) => item && typeof item === 'object' && typeof item.id === 'string')
+    .filter(isRecord)
+    .filter((item) => typeof item.id === 'string')
     .slice(0, 200)
-    .map((item) => ({
+    .map((item): LogEntry => ({
       kind: item.kind === 'donation' ? 'donation' : 'security',
       id: String(item.id).slice(0, 160),
       provider: typeof item.provider === 'string' ? item.provider.slice(0, 32) : 'unknown',
@@ -47,7 +103,7 @@ function parseOverviewPayload(raw) {
   return { status: rawStatus, logs: safeLogs };
 }
 
-function formatUptime(totalSeconds) {
+function formatUptime(totalSeconds: number | undefined): string {
   const seconds = Math.max(0, Number(totalSeconds) || 0);
   const days = Math.floor(seconds / 86400);
   const hours = Math.floor((seconds % 86400) / 3600);
@@ -59,7 +115,7 @@ function formatUptime(totalSeconds) {
   return `${secs}s`;
 }
 
-function formatAmount(amount, currency) {
+function formatAmount(amount: number, currency: string): string {
   try {
     return new Intl.NumberFormat('id-ID', {
       style: 'currency',
@@ -71,7 +127,7 @@ function formatAmount(amount, currency) {
   }
 }
 
-function formatRelativeTime(iso) {
+function formatRelativeTime(iso: string): string {
   if (!iso) return '-';
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return '-';
@@ -84,14 +140,14 @@ function formatRelativeTime(iso) {
   return new Date(ts).toLocaleDateString('id-ID', { day: '2-digit', month: 'short' });
 }
 
-function formatClockTime(iso) {
+function formatClockTime(iso: string): string {
   if (!iso) return '-';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '-';
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
-const STATUS_META = {
+const STATUS_META: Record<string, { label: string; dot: string; text: string }> = {
   queued: { label: 'Queued', dot: 'bg-amber-600', text: 'text-amber-800' },
   in_flight: { label: 'In-flight', dot: 'bg-blue-600', text: 'text-blue-800' },
   acknowledged: { label: 'Delivered', dot: 'bg-emerald-600', text: 'text-emerald-800' },
@@ -100,7 +156,7 @@ const STATUS_META = {
   rejected_queue_full: { label: 'Queue full', dot: 'bg-red-600', text: 'text-red-700' },
 };
 
-function StatusIndicator({ status }) {
+function StatusIndicator({ status }: { status: string }) {
   const meta = STATUS_META[status] || {
     label: status || 'Unknown',
     dot: 'bg-neutral-400',
@@ -115,7 +171,14 @@ function StatusIndicator({ status }) {
   );
 }
 
-function MetricCell({ label, value, sub, className = '' }) {
+interface MetricCellProps {
+  label: string;
+  value: ReactNode;
+  sub?: string;
+  className?: string;
+}
+
+function MetricCell({ label, value, sub, className = '' }: MetricCellProps) {
   return (
     <div className={`px-3.5 py-3 sm:px-4 sm:py-3.5 ${className}`}>
       <dt className="text-[11px] font-medium uppercase tracking-wider text-[#6E6D68]">{label}</dt>
@@ -127,7 +190,13 @@ function MetricCell({ label, value, sub, className = '' }) {
   );
 }
 
-function SystemRow({ label, value, mono = false }) {
+interface SystemRowProps {
+  label: string;
+  value: ReactNode;
+  mono?: boolean;
+}
+
+function SystemRow({ label, value, mono = false }: SystemRowProps) {
   return (
     <div className="flex items-baseline justify-between gap-4 py-2 text-xs">
       <dt className="text-[#6E6D68]">{label}</dt>
@@ -143,16 +212,16 @@ export default function App() {
   const [tokenInput, setTokenInput] = useState('');
   const [showKey, setShowKey] = useState(false);
 
-  const [status, setStatus] = useState(null);
-  const [logs, setLogs] = useState([]);
-  const [filter, setFilter] = useState('all');
+  const [status, setStatus] = useState<OverviewStatus | null>(null);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [filter, setFilter] = useState<LogFilter>('all');
   const [query, setQuery] = useState('');
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [lastSyncedAt, setLastSyncedAt] = useState('');
 
-  const abortRef = useRef(null);
+  const abortRef = useRef<AbortController | null>(null);
   const requestSeqRef = useRef(0);
 
   const handleLogout = useCallback(() => {
@@ -169,7 +238,7 @@ export default function App() {
     setError('');
   }, []);
 
-  const fetchDashboard = useCallback(async (activeToken) => {
+  const fetchDashboard = useCallback(async (activeToken: string) => {
     if (!activeToken) return;
 
     // Cancel any prior in-flight request to prevent out-of-order response races.
@@ -210,7 +279,7 @@ export default function App() {
         return;
       }
 
-      const data = await res.json();
+      const data: unknown = await res.json();
       if (seq !== requestSeqRef.current) return;
 
       const parsed = parseOverviewPayload(data);
@@ -225,7 +294,7 @@ export default function App() {
         new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
       );
     } catch (err) {
-      if (err?.name === 'AbortError' || seq !== requestSeqRef.current) return;
+      if ((err instanceof Error && err.name === 'AbortError') || seq !== requestSeqRef.current) return;
       setError('Network error while contacting server.');
     } finally {
       if (seq === requestSeqRef.current) {
@@ -283,7 +352,7 @@ export default function App() {
     });
   }, [logs, filter, query]);
 
-  const handleConnect = (e) => {
+  const handleConnect = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const cleaned = tokenInput.trim();
     if (!isValidApiKey(cleaned)) {
@@ -478,11 +547,11 @@ export default function App() {
             {/* Filter & Search Bar */}
             <div className="space-y-2.5 border-b border-[#E4E2DC] p-3 sm:flex sm:items-center sm:justify-between sm:space-y-0 sm:px-4">
               <div className="grid grid-cols-3 gap-1 rounded-md bg-[#F2F0EB] p-1 sm:inline-grid">
-                {[
+                {([
                   { id: 'all', label: 'All', count: counts.all },
                   { id: 'donation', label: 'Donations', count: counts.donation },
                   { id: 'security', label: 'Security', count: counts.security },
-                ].map((tab) => (
+                ] satisfies { id: LogFilter; label: string; count: number }[]).map((tab) => (
                   <button
                     key={tab.id}
                     type="button"

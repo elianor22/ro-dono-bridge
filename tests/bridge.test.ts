@@ -3,18 +3,37 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
+import type { Server } from 'node:http';
 
-import { loadDbEnv, loadEnv } from '../src/config/env.js';
-import { buildKnexConfig, createDbClient, MIGRATIONS_DIR, SEEDS_DIR } from '../src/db/client.js';
+import type { Knex } from 'knex';
+import { z } from 'zod';
+
+import { type AppEnv, loadDbEnv, loadEnv } from '../src/config/env.js';
+import { StableNameMigrationSource } from '../src/db/migrationSource.js';
+import { buildKnexConfig, createDbClient, SEEDS_DIR } from '../src/db/client.js';
 import * as initMigration from '../src/db/migrations/202612230001_init_ro_dono_bridge.js';
 import { seed as sampleSeed } from '../src/db/seeds/01_sample_donations.js';
-import { createApp } from '../src/index.js';
+import { type CreateAppOptions, createApp } from '../src/index.js';
+import { strictIntQueryParam } from '../src/middlewares/validate.js';
+import type { NormalizedDonation } from '../src/providers/base.js';
 import { DbDonationQueue } from '../src/services/dbQueue.js';
 import { IdempotencyStore } from '../src/services/idempotency.js';
 import { sanitizeDonorName, sanitizeMessage } from '../src/services/sanitizer.js';
+import type { AckResult, LogEntry, QueueStatus, StorageInfo } from '../src/types.js';
 
-function createTestEnv(overrides = {}) {
+interface PollResponse {
+  count: number;
+  donations: NormalizedDonation[];
+}
+
+interface OverviewResponse {
+  status: QueueStatus & { storage: StorageInfo };
+  logs: LogEntry[];
+}
+
+function createTestEnv(overrides: Record<string, string> = {}): AppEnv {
   return loadEnv({
     NODE_ENV: 'test',
     PORT: '3000',
@@ -27,7 +46,7 @@ function createTestEnv(overrides = {}) {
   });
 }
 
-function signSaweria(rawBody, secret) {
+function signSaweria(rawBody: string, secret: string): string {
   return crypto.createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex');
 }
 
@@ -35,18 +54,22 @@ function recentIso(offsetMs = 0) {
   return new Date(Date.now() + offsetMs).toISOString();
 }
 
-async function withServer(env, options, fn) {
+async function withServer(
+  env: AppEnv,
+  options: CreateAppOptions,
+  fn: (baseUrl: string) => Promise<void>
+): Promise<void> {
   const { app } = await createApp(env, options);
-  const server = await new Promise((resolve) => {
+  const server = await new Promise<Server>((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
-  const address = server.address();
+  const address = server.address() as AddressInfo;
   const baseUrl = `http://127.0.0.1:${address.port}`;
 
   try {
     await fn(baseUrl);
   } finally {
-    await new Promise((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
     });
   }
@@ -166,7 +189,18 @@ test('knex migrations and seeders are wired and block accidental production seed
       'postgresql://postgres.abcd1234:StrongPass99!@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres?sslmode=require',
   });
   const cfg = buildKnexConfig(pgEnv);
-  assert.equal(cfg.migrations.directory, MIGRATIONS_DIR);
+  assert.ok(cfg.migrations.migrationSource instanceof StableNameMigrationSource);
+  const [firstMigration] = await cfg.migrations.migrationSource.getMigrations();
+  assert.ok(firstMigration);
+  // Existing databases recorded this exact name, so the .ts source must keep reporting .js.
+  assert.equal(
+    cfg.migrations.migrationSource.getMigrationName(firstMigration),
+    '202612230001_init_ro_dono_bridge.js'
+  );
+  assert.equal(
+    typeof (await cfg.migrations.migrationSource.getMigration(firstMigration)).up,
+    'function'
+  );
   assert.equal(cfg.seeds.directory, SEEDS_DIR);
   assert.equal(typeof initMigration.up, 'function');
   assert.equal(typeof initMigration.down, 'function');
@@ -177,7 +211,7 @@ test('knex migrations and seeders are wired and block accidental production seed
   try {
     process.env.NODE_ENV = 'production';
     delete process.env.ALLOW_PROD_SEED;
-    await assert.rejects(() => sampleSeed({}), /Refusing to run sample seed in production/);
+    await assert.rejects(() => sampleSeed({} as Knex), /Refusing to run sample seed in production/);
   } finally {
     process.env.NODE_ENV = prevNodeEnv;
     if (prevAllow === undefined) delete process.env.ALLOW_PROD_SEED;
@@ -186,9 +220,9 @@ test('knex migrations and seeders are wired and block accidental production seed
 });
 
 test('DbDonationQueue.recordRejected never touches the database (anti pre-auth DB write DoS)', () => {
-  const forbiddenDb = () => {
+  const forbiddenDb = (() => {
     throw new Error('DB must not be called for pre-auth rejected webhooks');
-  };
+  }) as unknown as Knex;
   const dbQueue = new DbDonationQueue(forbiddenDb);
   // Should store strictly in bounded memory without invoking forbiddenDb
   dbQueue.recordRejected('saweria', 'Invalid webhook signature');
@@ -325,7 +359,7 @@ test('concurrent duplicate webhooks and concurrent Roblox polls have zero race c
       Array.from({ length: 4 }, () =>
         fetch(`${baseUrl}/api/roblox/poll?limit=2`, {
           headers: { Authorization: `Bearer ${env.ROBLOX_API_KEY}` },
-        }).then((r) => r.json())
+        }).then((r) => r.json() as Promise<PollResponse>)
       )
     );
 
@@ -412,11 +446,13 @@ test('end-to-end webhook, deduplicated ack, cache-control, overview endpoint, an
     });
     assert.equal(pollRes.status, 200);
     assert.equal(pollRes.headers.get('cache-control'), 'no-store');
-    const pollJson = await pollRes.json();
+    const pollJson = (await pollRes.json()) as PollResponse;
+    const [polled] = pollJson.donations;
+    assert.ok(polled);
     assert.equal(pollJson.count, 1);
-    assert.equal(pollJson.donations[0].donorName, 'Siti');
-    assert.equal(pollJson.donations[0].message, 'Semangat evil()terus!');
-    assert.equal('donator_email' in pollJson.donations[0], false);
+    assert.equal(polled.donorName, 'Siti');
+    assert.equal(polled.message, 'Semangat evil()terus!');
+    assert.equal('donator_email' in polled, false);
 
     // Duplicate IDs in ack payload should deduplicate cleanly
     const ackRes = await fetch(`${baseUrl}/api/roblox/ack`, {
@@ -428,7 +464,7 @@ test('end-to-end webhook, deduplicated ack, cache-control, overview endpoint, an
       body: JSON.stringify({ ids: ['saweria:tx-1001', 'saweria:tx-1001'] }),
     });
     assert.equal(ackRes.status, 200);
-    const ackJson = await ackRes.json();
+    const ackJson = (await ackRes.json()) as AckResult;
     assert.equal(ackJson.acknowledged, 1);
     assert.deepEqual(ackJson.notFound, []);
 
@@ -437,7 +473,7 @@ test('end-to-end webhook, deduplicated ack, cache-control, overview endpoint, an
     });
     assert.equal(overviewRes.status, 200);
     assert.equal(overviewRes.headers.get('cache-control'), 'no-store');
-    const overviewJson = await overviewRes.json();
+    const overviewJson = (await overviewRes.json()) as OverviewResponse;
     assert.equal(overviewJson.status.storage.mode, 'memory');
     assert.equal(overviewJson.status.queue.total, 0);
     assert.equal(overviewJson.status.counters.totalAcknowledged, 1);
@@ -471,7 +507,7 @@ test('CORS blocks unknown origins and SPA fallback does not swallow /api/* 404s'
 
       const missingApiRes = await fetch(`${baseUrl}/api/nonexistent`);
       assert.equal(missingApiRes.status, 404);
-      const missingApiJson = await missingApiRes.json();
+      const missingApiJson = (await missingApiRes.json()) as { error: string };
       assert.equal(missingApiJson.error, 'API endpoint not found');
 
       const spaRes = await fetch(`${baseUrl}/dashboard`);
@@ -578,4 +614,63 @@ test('zero-trust validation rejects bad methods, unexpected queries, HPP, bad Co
     });
     assert.equal(hugeAuthRes.status, 401);
   });
+});
+
+test('omitted limit falls back to the default on every endpoint that accepts it', async () => {
+  const env = createTestEnv();
+
+  await withServer(env, {}, async (baseUrl) => {
+    // One more than the poll default, so the applied default is observable.
+    for (let i = 1; i <= 11; i++) {
+      const payload = JSON.stringify({
+        created_at: recentIso(),
+        id: `tx-default-${i}`,
+        amount_raw: 10000,
+      });
+      const res = await fetch(`${baseUrl}/api/webhook/saweria`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'saweria-callback-signature': signSaweria(payload, env.SAWERIA_WEBHOOK_SECRET),
+        },
+        body: payload,
+      });
+      assert.equal(res.status, 202);
+    }
+
+    const results: Record<string, number> = {};
+    for (const [route, key] of [
+      ['/api/roblox/poll', env.ROBLOX_API_KEY],
+      ['/api/admin/overview', env.ADMIN_API_KEY],
+      ['/api/admin/logs', env.ADMIN_API_KEY],
+    ] as const) {
+      const res = await fetch(`${baseUrl}${route}`, {
+        headers: { Authorization: `Bearer ${key}` },
+      });
+      results[route] = res.status;
+      if (route === '/api/roblox/poll' && res.status === 200) {
+        assert.equal(((await res.json()) as PollResponse).count, 10);
+      }
+    }
+    assert.deepEqual(results, {
+      '/api/roblox/poll': 200,
+      '/api/admin/overview': 200,
+      '/api/admin/logs': 200,
+    });
+  });
+});
+
+test('strictIntQueryParam applies each default when the key is missing and still rejects bad values', () => {
+  for (const [min, max, fallback] of [
+    [1, 50, 10],
+    [1, 200, 50],
+    [1, 200, 100],
+  ] as const) {
+    const schema = z.object({ limit: strictIntQueryParam(min, max, fallback) }).strict();
+    assert.deepEqual(schema.safeParse({}).data, { limit: fallback });
+    assert.deepEqual(schema.safeParse({ limit: String(max) }).data, { limit: max });
+    for (const bad of ['', '0', String(max + 1), '0x10', '1e1', '1.5', ' 5', ['1', '2'], null]) {
+      assert.equal(schema.safeParse({ limit: bad }).success, false, `accepted ${String(bad)}`);
+    }
+  }
 });

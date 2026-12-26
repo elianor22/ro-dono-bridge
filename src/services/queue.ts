@@ -1,17 +1,31 @@
+import type { NormalizedDonation } from '../providers/base.js';
+import type { AckResult, DonationStatus, LogEntry, QueueStatus } from '../types.js';
 import { DuplicateDonationError, QueueFullError } from '../utils/errors.js';
+
+export interface DonationQueueOptions {
+  maxQueueSize?: number;
+  leaseMs?: number;
+  maxLogSize?: number;
+}
+
+interface QueueItem {
+  donation: NormalizedDonation;
+  leasedUntil: number;
+  enqueuedAt: number;
+}
 
 /**
  * Memory-bounded donation queue with lease-based delivery for Roblox polling
  * and a capped sanitized audit log for the admin dashboard.
  */
 export class DonationQueue {
-  #items = new Map();
-  #logs = [];
-  #maxQueueSize;
-  #leaseMs;
-  #maxLogSize;
-  #startedAt = Date.now();
-  #metrics = {
+  readonly #items = new Map<string, QueueItem>();
+  readonly #logs: LogEntry[] = [];
+  readonly #maxQueueSize: number;
+  readonly #leaseMs: number;
+  readonly #maxLogSize: number;
+  readonly #startedAt = Date.now();
+  readonly #metrics = {
     totalReceived: 0,
     totalAcknowledged: 0,
     totalDuplicates: 0,
@@ -21,25 +35,22 @@ export class DonationQueue {
   /**
    * Indicates idempotency is coordinated externally via IdempotencyStore.tryAcquire().
    */
-  handlesIdempotencyAtomically = false;
+  readonly handlesIdempotencyAtomically = false;
 
-  /**
-   * @param {{ maxQueueSize?: number, leaseMs?: number, maxLogSize?: number }} [options]
-   */
-  constructor({ maxQueueSize = 2000, leaseMs = 30_000, maxLogSize = 200 } = {}) {
+  constructor({ maxQueueSize = 2000, leaseMs = 30_000, maxLogSize = 200 }: DonationQueueOptions = {}) {
     this.#maxQueueSize = maxQueueSize;
     this.#leaseMs = leaseMs;
     this.#maxLogSize = maxLogSize;
   }
 
-  #pushLog(entry) {
+  #pushLog(entry: LogEntry): void {
     this.#logs.unshift(entry);
     if (this.#logs.length > this.#maxLogSize) {
       this.#logs.length = this.#maxLogSize;
     }
   }
 
-  #updateDonationLogStatus(id, status) {
+  #updateDonationLogStatus(id: string, status: DonationStatus): void {
     const existing = this.#logs.find((log) => log.id === id && log.kind === 'donation');
     if (existing) {
       existing.status = status;
@@ -47,10 +58,7 @@ export class DonationQueue {
     }
   }
 
-  /**
-   * @param {import('../providers/base.js').NormalizedDonation} donation
-   */
-  enqueue(donation) {
+  enqueue(donation: NormalizedDonation): void {
     if (this.#items.has(donation.id)) {
       throw new DuplicateDonationError(donation.id);
     }
@@ -91,12 +99,9 @@ export class DonationQueue {
 
   /**
    * Returns up to `limit` unleased (or lease-expired) donations and leases them.
-   *
-   * @param {number} [limit]
-   * @param {number} [now]
    */
-  poll(limit = 10, now = Date.now()) {
-    const result = [];
+  poll(limit = 10, now = Date.now()): NormalizedDonation[] {
+    const result: NormalizedDonation[] = [];
 
     for (const entry of this.#items.values()) {
       if (result.length >= limit) {
@@ -115,13 +120,11 @@ export class DonationQueue {
   /**
    * Acknowledges processed donations from Roblox and removes them from the queue.
    * Deduplicates IDs so behavior matches DbDonationQueue.
-   *
-   * @param {string[]} ids
    */
-  ack(ids) {
+  ack(ids: string[]): AckResult {
     const uniqueIds = Array.from(new Set(ids));
     let acknowledged = 0;
-    const notFound = [];
+    const notFound: string[] = [];
 
     for (const id of uniqueIds) {
       if (this.#items.delete(id)) {
@@ -136,7 +139,7 @@ export class DonationQueue {
     return { acknowledged, notFound };
   }
 
-  recordDuplicate(provider) {
+  recordDuplicate(provider: string): void {
     this.#metrics.totalDuplicates += 1;
     this.#pushLog({
       kind: 'security',
@@ -148,7 +151,7 @@ export class DonationQueue {
     });
   }
 
-  recordRejected(provider, detail = 'Rejected invalid webhook') {
+  recordRejected(provider: string, detail = 'Rejected invalid webhook'): void {
     this.#metrics.totalRejected += 1;
     this.#pushLog({
       kind: 'security',
@@ -160,7 +163,7 @@ export class DonationQueue {
     });
   }
 
-  getStatus(now = Date.now()) {
+  getStatus(now = Date.now()): QueueStatus {
     let inFlightCount = 0;
     let pendingCount = 0;
 
@@ -186,7 +189,7 @@ export class DonationQueue {
     };
   }
 
-  getLogs(limit = 50) {
+  getLogs(limit = 50): LogEntry[] {
     return this.#logs.slice(0, limit);
   }
 }

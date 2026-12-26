@@ -7,12 +7,11 @@ const MULTI_WHITESPACE_RE = /\s+/g;
 /**
  * Normalizes and sanitizes untrusted user text for safe display in both
  * React dashboards and Roblox RichText/TextLabel UIs.
- *
- * @param {unknown} value
- * @param {{ maxLength: number, fallback?: string }} options
- * @returns {string}
  */
-export function sanitizeText(value, { maxLength, fallback = '' }) {
+export function sanitizeText(
+  value: unknown,
+  { maxLength, fallback = '' }: { maxLength: number; fallback?: string }
+): string {
   if (typeof value !== 'string') {
     return fallback;
   }
@@ -30,10 +29,10 @@ export function sanitizeText(value, { maxLength, fallback = '' }) {
   return cleaned.length > 0 ? cleaned : fallback;
 }
 
-export function sanitizeDonorName(name) {
+export function sanitizeDonorName(name: unknown): string {
   return sanitizeText(name, { maxLength: 50, fallback: 'Anonymous' });
 }
 
-export function sanitizeMessage(message) {
+export function sanitizeMessage(message: unknown): string {
   return sanitizeText(message, { maxLength: 200, fallback: '' });
 }

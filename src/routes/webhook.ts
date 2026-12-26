@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type RequestHandler } from 'express';
 import { z } from 'zod';
 import { createWebhookJsonParser } from '../middlewares/security.js';
 import {
@@ -7,6 +7,10 @@ import {
   requireJsonContentType,
   validateRequest,
 } from '../middlewares/validate.js';
+import type { NormalizedDonation } from '../providers/base.js';
+import type { ProviderRegistry } from '../providers/index.js';
+import type { IdempotencyStore } from '../services/idempotency.js';
+import type { AnyDonationQueue, AnyIdempotencyStore } from '../types.js';
 import { AppError, DuplicateDonationError } from '../utils/errors.js';
 
 const webhookParamsSchema = z
@@ -15,17 +19,23 @@ const webhookParamsSchema = z
   })
   .strict();
 
-/**
- * @param {{
- *   providers: ReturnType<import('../providers/index.js').createProviderRegistry>,
- *   idempotency: import('../services/idempotency.js').IdempotencyStore | import('../services/dbIdempotency.js').DbIdempotencyStore,
- *   queue: import('../services/queue.js').DonationQueue | import('../services/dbQueue.js').DbDonationQueue,
- *   rateLimiter: import('express').RequestHandler
- * }} deps
- */
-export function createWebhookRouter({ providers, idempotency, queue, rateLimiter }) {
+export interface WebhookRouterDeps {
+  providers: ProviderRegistry;
+  idempotency: AnyIdempotencyStore;
+  queue: AnyDonationQueue;
+  rateLimiter: RequestHandler;
+}
+
+export function createWebhookRouter({
+  providers,
+  idempotency,
+  queue,
+  rateLimiter,
+}: WebhookRouterDeps): Router {
   const router = Router();
   const webhookJsonParser = createWebhookJsonParser();
+  // Only the in-memory queue needs an external claim; createApp always pairs it with IdempotencyStore.
+  const claimStore = queue.handlesIdempotencyAtomically ? null : (idempotency as IdempotencyStore);
 
   // Zero-trust pipeline:
   // 1. Rate limit  2. Params/query validation  3. Strict Content-Type
@@ -43,7 +53,8 @@ export function createWebhookRouter({ providers, idempotency, queue, rateLimiter
     guardJsonPayload,
     async (req, res, next) => {
       try {
-        const provider = providers.get(req.validated.params.provider);
+        const params = req.validated.params as z.infer<typeof webhookParamsSchema>;
+        const provider = providers.get(params.provider);
         if (!provider) {
           return next(new AppError(404, 'Unknown donation provider'));
         }
@@ -55,7 +66,7 @@ export function createWebhookRouter({ providers, idempotency, queue, rateLimiter
           return next(err);
         }
 
-        let donation;
+        let donation: NormalizedDonation;
         try {
           donation = provider.parseAndValidate(req.body);
         } catch (err) {
@@ -63,7 +74,7 @@ export function createWebhookRouter({ providers, idempotency, queue, rateLimiter
           return next(err);
         }
 
-        if (queue.handlesIdempotencyAtomically) {
+        if (!claimStore) {
           // Database mode: idempotency claim + queue insert happen in one atomic transaction.
           try {
             await queue.enqueue(donation);
@@ -80,7 +91,7 @@ export function createWebhookRouter({ providers, idempotency, queue, rateLimiter
           }
         } else {
           // Memory mode: synchronous atomic claim prevents TOCTOU races across concurrent requests.
-          if (!idempotency.tryAcquire(donation.id)) {
+          if (!claimStore.tryAcquire(donation.id)) {
             await queue.recordDuplicate(provider.name);
             return res.status(200).json({
               ok: true,
@@ -101,7 +112,7 @@ export function createWebhookRouter({ providers, idempotency, queue, rateLimiter
               });
             }
             // Release reservation if enqueue failed (e.g. QueueFullError 503) so provider can retry.
-            idempotency.remove(donation.id);
+            claimStore.remove(donation.id);
             return next(err);
           }
         }

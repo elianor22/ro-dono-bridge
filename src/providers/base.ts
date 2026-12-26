@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type { Request } from 'express';
 import { z } from 'zod';
 
 /**
@@ -19,57 +20,42 @@ export const NormalizedDonationSchema = z
   })
   .strict();
 
-/**
- * @typedef {z.infer<typeof NormalizedDonationSchema>} NormalizedDonation
- */
+export type NormalizedDonation = z.infer<typeof NormalizedDonationSchema>;
+
 
 /**
  * Base adapter interface for donation webhook providers.
  * Every provider adapter must implement `verifySignature(req)` and `parseAndValidate(body)`.
  */
-export class BaseProvider {
-  /**
-   * @param {string} name
-   */
-  constructor(name) {
-    if (new.target === BaseProvider) {
-      throw new Error('BaseProvider is abstract and cannot be instantiated directly');
-    }
+export abstract class BaseProvider {
+  readonly name: string;
+
+  constructor(name: string) {
     this.name = name;
   }
 
   /**
    * Verifies the cryptographic signature/secret on the incoming webhook request.
    * Must throw WebhookAuthError on failure.
-   *
-   * @param {import('express').Request} _req
    */
-  verifySignature(_req) {
-    throw new Error(`${this.name}: verifySignature() is not implemented`);
-  }
+  abstract verifySignature(req: Request): void;
 
   /**
    * Validates the webhook body strictly with Zod, sanitizes user strings,
    * and returns a NormalizedDonation object.
    * Must throw WebhookValidationError on invalid payloads.
-   *
-   * @param {unknown} _body
-   * @returns {NormalizedDonation}
    */
-  parseAndValidate(_body) {
-    throw new Error(`${this.name}: parseAndValidate() is not implemented`);
-  }
+  abstract parseAndValidate(body: unknown): NormalizedDonation;
 
   /**
    * Verifies an HMAC-SHA256 hex signature (optionally prefixed with "sha256=")
    * against a raw request Buffer using constant-time comparison.
-   *
-   * @param {Buffer | undefined} rawBody
-   * @param {string} secret
-   * @param {string | undefined} providedSignature
-   * @returns {boolean}
    */
-  static verifyHmacSha256Hex(rawBody, secret, providedSignature) {
+  static verifyHmacSha256Hex(
+    rawBody: Buffer | undefined,
+    secret: string,
+    providedSignature: string | undefined
+  ): boolean {
     if (!Buffer.isBuffer(rawBody) || rawBody.length === 0) {
       return false;
     }
@@ -102,12 +88,8 @@ export class BaseProvider {
 
   /**
    * Constant-time comparison for shared-secret webhook headers (e.g. X-Webhook-Token).
-   *
-   * @param {string | undefined} provided
-   * @param {string} expected
-   * @returns {boolean}
    */
-  static timingSafeEqualToken(provided, expected) {
+  static timingSafeEqualToken(provided: string | undefined, expected: string): boolean {
     if (typeof provided !== 'string' || typeof expected !== 'string') {
       return false;
     }

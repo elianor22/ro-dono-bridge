@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type RequestHandler } from 'express';
 import { z } from 'zod';
 import { createApiJsonParser, noStoreCache } from '../middlewares/security.js';
 import {
@@ -8,6 +8,7 @@ import {
   strictIntQueryParam,
   validateRequest,
 } from '../middlewares/validate.js';
+import type { AnyDonationQueue } from '../types.js';
 
 const DONATION_ID_RE = /^[a-z0-9_-]{1,32}:[^\u0000-\u001F\u007F\s]{1,128}$/;
 
@@ -23,14 +24,17 @@ const ackBodySchema = z
   })
   .strict();
 
-/**
- * @param {{
- *   queue: import('../services/queue.js').DonationQueue | import('../services/dbQueue.js').DbDonationQueue,
- *   rateLimiter: import('express').RequestHandler,
- *   requireAuth: import('express').RequestHandler
- * }} deps
- */
-export function createRobloxRouter({ queue, rateLimiter, requireAuth }) {
+export interface RobloxRouterDeps {
+  queue: AnyDonationQueue;
+  rateLimiter: RequestHandler;
+  requireAuth: RequestHandler;
+}
+
+export function createRobloxRouter({
+  queue,
+  rateLimiter,
+  requireAuth,
+}: RobloxRouterDeps): Router {
   const router = Router();
   const apiJsonParser = createApiJsonParser('16kb');
 
@@ -44,7 +48,8 @@ export function createRobloxRouter({ queue, rateLimiter, requireAuth }) {
     }),
     async (req, res, next) => {
       try {
-        const donations = await queue.poll(req.validated.query.limit);
+        const { limit } = req.validated.query as z.infer<typeof pollQuerySchema>;
+        const donations = await queue.poll(limit);
         return res.json({
           ok: true,
           count: donations.length,
@@ -71,7 +76,8 @@ export function createRobloxRouter({ queue, rateLimiter, requireAuth }) {
     }),
     async (req, res, next) => {
       try {
-        const result = await queue.ack(req.validated.body.ids);
+        const { ids } = req.validated.body as z.infer<typeof ackBodySchema>;
+        const result = await queue.ack(ids);
         return res.json({
           ok: true,
           acknowledged: result.acknowledged,

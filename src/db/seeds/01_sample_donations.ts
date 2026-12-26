@@ -1,10 +1,10 @@
+import type { Knex } from 'knex';
+
 /**
  * Development & staging sample seed data for ro-dono-bridge.
  * Idempotent (safe to re-run) and blocked in NODE_ENV=production unless ALLOW_PROD_SEED=true.
- *
- * @param {import('knex').Knex} knex
  */
-export async function seed(knex) {
+export async function seed(knex: Knex): Promise<void> {
   if (process.env.NODE_ENV === 'production' && process.env.ALLOW_PROD_SEED !== 'true') {
     throw new Error(
       'Refusing to run sample seed in production. Set ALLOW_PROD_SEED=true to override intentionally.'
@@ -15,7 +15,7 @@ export async function seed(knex) {
   const ttlMs = Number(process.env.IDEMPOTENCY_TTL_MS) || 86_400_000;
   const leaseMs = Number(process.env.QUEUE_LEASE_MS) || 30_000;
 
-  const isoAgo = (minutes) => new Date(now - minutes * 60_000).toISOString();
+  const isoAgo = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
 
   const sampleDonations = [
     {

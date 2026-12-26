@@ -1,7 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import knex from 'knex';
+import type { ConnectionOptions } from 'node:tls';
+import knex, { type Knex } from 'knex';
+import type { AppEnv, DbEnv } from '../config/env.js';
+import { StableNameMigrationSource } from './migrationSource.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -11,7 +14,10 @@ const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
 export const MIGRATIONS_DIR = path.resolve(__dirname, 'migrations');
 export const SEEDS_DIR = path.resolve(__dirname, 'seeds');
 
-function buildSslConfig(env, parsedUrl) {
+function buildSslConfig(
+  env: AppEnv | DbEnv,
+  parsedUrl: URL
+): Pick<ConnectionOptions, 'rejectUnauthorized' | 'ca'> | undefined {
   if (env.DB_SSL === 'false') {
     return undefined;
   }
@@ -29,7 +35,7 @@ function buildSslConfig(env, parsedUrl) {
     return undefined;
   }
 
-  const sslConfig = {
+  const sslConfig: Pick<ConnectionOptions, 'rejectUnauthorized' | 'ca'> = {
     rejectUnauthorized: env.DB_SSL_REJECT_UNAUTHORIZED,
   };
 
@@ -48,10 +54,8 @@ function buildSslConfig(env, parsedUrl) {
 /**
  * Builds a dialect-aware Knex configuration for PostgreSQL (Supabase) or MySQL.
  * Shared between runtime startup and the Knex CLI (`knexfile.js`).
- *
- * @param {ReturnType<import('../config/env.js').loadEnv>} env
  */
-export function buildKnexConfig(env) {
+export function buildKnexConfig(env: AppEnv | DbEnv) {
   if (env.STORAGE_MODE !== 'database' || !env.DATABASE_URL || !env.DB_RESOLVED_CLIENT) {
     throw new Error('Database configuration requires STORAGE_MODE=database and a valid DATABASE_URL');
   }
@@ -79,29 +83,25 @@ export function buildKnexConfig(env) {
       acquireTimeoutMillis: 10_000,
     },
     migrations: {
-      directory: MIGRATIONS_DIR,
+      migrationSource: new StableNameMigrationSource(MIGRATIONS_DIR),
       tableName: 'knex_migrations',
     },
     seeds: {
       directory: SEEDS_DIR,
     },
-  };
+  } satisfies Knex.Config;
 }
 
 /**
  * Creates a Knex query builder instance supporting both PostgreSQL (Supabase) and MySQL.
- *
- * @param {ReturnType<import('../config/env.js').loadEnv>} env
  */
-export function createDbClient(env) {
+export function createDbClient(env: AppEnv | DbEnv): Knex {
   return knex(buildKnexConfig(env));
 }
 
 /**
  * Verifies database connectivity at startup (fail-closed).
- *
- * @param {import('knex').Knex} db
  */
-export async function verifyDbConnection(db) {
+export async function verifyDbConnection(db: Knex): Promise<void> {
   await db.raw('SELECT 1');
 }

@@ -1,16 +1,20 @@
-import express from 'express';
+import type { IncomingMessage } from 'node:http';
+import express, {
+  type ErrorRequestHandler,
+  type Express,
+  type Request,
+  type RequestHandler,
+} from 'express';
 import helmet from 'helmet';
+import type { AppEnv } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
 
 /**
  * Applies HTTP hardening, proxy trust, and strict CORS.
  * JSON body parsers are intentionally mounted per-route AFTER rate limiters
  * so unauthenticated or throttled traffic never triggers JSON/rawBody allocation.
- *
- * @param {import('express').Express} app
- * @param {ReturnType<import('../config/env.js').loadEnv>} env
  */
-export function applySecurityMiddlewares(app, env) {
+export function applySecurityMiddlewares(app: Express, env: AppEnv): void {
   app.disable('x-powered-by');
   app.set('trust proxy', env.TRUST_PROXY);
 
@@ -75,12 +79,12 @@ export function applySecurityMiddlewares(app, env) {
  * Scoped JSON body parser for webhook routes that preserves `req.rawBody`
  * for HMAC signature verification while capping size to 64kb.
  */
-export function createWebhookJsonParser() {
+export function createWebhookJsonParser(): RequestHandler {
   return express.json({
     limit: '64kb',
     strict: true,
-    verify: (req, _res, buf) => {
-      req.rawBody = buf;
+    verify: (req: IncomingMessage, _res, buf) => {
+      (req as Request).rawBody = buf;
     },
   });
 }
@@ -88,7 +92,7 @@ export function createWebhookJsonParser() {
 /**
  * Scoped JSON body parser for authenticated internal API routes (no rawBody copy).
  */
-export function createApiJsonParser(limit = '16kb') {
+export function createApiJsonParser(limit = '16kb'): RequestHandler {
   return express.json({
     limit,
     strict: true,
@@ -98,24 +102,24 @@ export function createApiJsonParser(limit = '16kb') {
 /**
  * Prevents browsers, proxies, and CDNs from caching sensitive API responses.
  */
-export function noStoreCache(_req, res, next) {
+export const noStoreCache: RequestHandler = (_req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Pragma', 'no-cache');
   return next();
-}
+};
 
 /**
  * 404 handler for unmatched API routes.
  */
-export function apiNotFoundHandler(_req, res) {
+export const apiNotFoundHandler: RequestHandler = (_req, res) => {
   res.status(404).json({ error: 'API endpoint not found' });
-}
+};
 
 /**
  * Global error handler that hides stack traces, paths, and payloads from clients
  * and logs only sanitized `req.path` (never query strings).
  */
-export function globalErrorHandler(err, req, res, next) {
+export const globalErrorHandler: ErrorRequestHandler = (err, req, res, next) => {
   if (res.headersSent) {
     return next(err);
   }
@@ -128,7 +132,7 @@ export function globalErrorHandler(err, req, res, next) {
     return res.status(413).json({ error: 'Payload too large' });
   }
 
-  if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400)) {
+  if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && 'status' in err && err.status === 400)) {
     return res.status(400).json({ error: 'Malformed JSON payload' });
   }
 
@@ -141,4 +145,4 @@ export function globalErrorHandler(err, req, res, next) {
   });
 
   return res.status(500).json({ error: 'Internal server error' });
-}
+};

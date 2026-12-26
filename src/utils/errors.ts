@@ -3,12 +3,10 @@
  * Internal details are never serialized to the HTTP response.
  */
 export class AppError extends Error {
-  /**
-   * @param {number} statusCode
-   * @param {string} publicMessage
-   * @param {string} [internalMessage]
-   */
-  constructor(statusCode, publicMessage, internalMessage) {
+  readonly statusCode: number;
+  readonly publicMessage: string;
+
+  constructor(statusCode: number, publicMessage: string, internalMessage?: string) {
     super(internalMessage || publicMessage);
     this.name = 'AppError';
     this.statusCode = statusCode;
@@ -17,14 +15,14 @@ export class AppError extends Error {
 }
 
 export class WebhookAuthError extends AppError {
-  constructor(publicMessage = 'Invalid webhook signature', internalMessage) {
+  constructor(publicMessage = 'Invalid webhook signature', internalMessage?: string) {
     super(401, publicMessage, internalMessage);
     this.name = 'WebhookAuthError';
   }
 }
 
 export class WebhookValidationError extends AppError {
-  constructor(publicMessage = 'Invalid webhook payload', internalMessage) {
+  constructor(publicMessage = 'Invalid webhook payload', internalMessage?: string) {
     super(400, publicMessage, internalMessage);
     this.name = 'WebhookValidationError';
   }
@@ -38,8 +36,13 @@ export class QueueFullError extends AppError {
 }
 
 export class DuplicateDonationError extends Error {
-  constructor(id) {
+  constructor(id: string) {
     super(`Duplicate donation: ${id}`);
     this.name = 'DuplicateDonationError';
   }
+}
+
+/** Safe message extraction for values caught as `unknown`. */
+export function errorMessage(err: unknown): unknown {
+  return (err as { message?: unknown } | null | undefined)?.message || err;
 }
