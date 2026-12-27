@@ -237,7 +237,8 @@ export async function createApp(env: AppEnv, options: CreateAppOptions = {}) {
     ? path.resolve(options.webDistDir, 'index.html')
     : findProjectFile('web/dist/index.html');
 
-  if (indexHtmlPath && fs.existsSync(indexHtmlPath)) {
+  const hasDashboard = indexHtmlPath !== null && fs.existsSync(indexHtmlPath);
+  if (hasDashboard) {
     app.use(
       express.static(path.dirname(indexHtmlPath), {
         index: false,
@@ -257,6 +258,7 @@ export async function createApp(env: AppEnv, options: CreateAppOptions = {}) {
 
   return {
     app,
+    hasDashboard,
     services: {
       db,
       queue,
@@ -289,7 +291,7 @@ if (isEntryPoint()) {
     process.exit(1);
   }
 
-  const { app, services } = appInstance;
+  const { app, hasDashboard, services } = appInstance;
 
   const server = app.listen(env.PORT, env.HOST, () => {
     const storageLabel =
@@ -302,6 +304,14 @@ if (isEntryPoint()) {
     console.log(
       `[ro-dono-bridge] Listening on http://${host}:${env.PORT} (${env.NODE_ENV}) | Storage: ${storageLabel}`
     );
+    // One process serves both. In development the dashboard runs on Vite's own port instead.
+    if (hasDashboard) {
+      console.log('[ro-dono-bridge] Dashboard and API are both running on this address.');
+    } else if (env.NODE_ENV === 'production') {
+      console.error(
+        '[ro-dono-bridge] The dashboard is missing, only the API is running. Run "npm run build", then start again.'
+      );
+    }
   });
 
   const shutdown = (signal: NodeJS.Signals) => {

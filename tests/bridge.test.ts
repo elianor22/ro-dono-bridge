@@ -847,6 +847,20 @@ test('CORS blocks unknown origins and SPA fallback does not swallow /api/* 404s'
   }
 });
 
+test('one app serves both the dashboard and the API, and reports a missing dashboard build', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ro-dono-dist-'));
+  try {
+    const withoutBuild = await createApp(createTestEnv(), { lookupRole, webDistDir: tempDir });
+    assert.equal(withoutBuild.hasDashboard, false);
+
+    fs.writeFileSync(path.join(tempDir, 'index.html'), '<!doctype html><html></html>');
+    const withBuild = await createApp(createTestEnv(), { lookupRole, webDistDir: tempDir });
+    assert.equal(withBuild.hasDashboard, true);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
 test('zero-trust validation rejects bad methods, unexpected queries, HPP, bad Content-Type, prototype keys, and malformed IDs', async () => {
   const env = createTestEnv();
 

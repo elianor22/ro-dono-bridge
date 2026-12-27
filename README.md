@@ -62,6 +62,8 @@ Jalankan `npm run setup` di komputermu dulu. Tabel database dan akun admin untuk
 | VPS tanpa Docker | `sh start.sh` |
 | Hosting Node.js lain | Build: `npm install --include=dev && npm run build`. Start: `npm start` |
 
+Dashboard dan API berjalan bersama dalam satu aplikasi dan satu alamat, jadi cukup satu service. `npm run build` mem-build keduanya, dan `npm start` menjalankan keduanya.
+
 Isi tiga environment variable ini dengan nilai dari `.env`: `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, dan `DATABASE_URL`. Selebihnya otomatis di Vercel, Render, dan Railway. Di belakang Nginx atau Cloudflare, tambahkan `TRUST_PROXY=1`.
 
 Paket gratis punya batas:
