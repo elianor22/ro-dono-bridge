@@ -35,7 +35,7 @@ import type { AckResult, LogEntry, QueueStatus, StorageInfo } from '../src/types
 
 interface PollResponse {
   count: number;
-  donations: NormalizedDonation[];
+  info: (Omit<NormalizedDonation, 'donorName'> & { username: string })[];
 }
 
 interface OverviewResponse {
@@ -312,8 +312,8 @@ test('an admin can give a waiting donation to the right Roblox player, once and 
     assert.equal((await request('/roblox/poll?players=Andi_99', robloxKey)).body.count, 0);
     assert.equal((await fix('Andi_99')).status, 200);
 
-    const { donations } = (await request('/roblox/poll?players=Andi_99', robloxKey)).body;
-    assert.deepEqual([donations[0].donorName, donations[0].amount], ['Andi_99', 5000]);
+    const { info } = (await request('/roblox/poll?players=Andi_99', robloxKey)).body;
+    assert.deepEqual([info[0].username, info[0].amount], ['Andi_99', 5000]);
     await request('/roblox/ack', robloxKey, { ids: [id] });
     assert.equal((await fix('Someone_1')).status, 409);
 
@@ -353,12 +353,12 @@ test('an admin can add a donation by hand, which the game receives like any othe
     const res = await fetch(`${baseUrl}/api/roblox/poll?players=budi_01`, {
       headers: { Authorization: `Bearer ${env.ROBLOX_API_KEY}` },
     });
-    const { donations } = (await res.json()) as PollResponse;
-    assert.equal(donations.length, 1);
-    assert.match(donations[0]?.id ?? '', /^manual:/);
-    assert.equal(donations[0]?.amount, 10_000);
-    assert.equal(donations[0]?.currency, 'IDR');
-    assert.equal(donations[0]?.message, 'semangat');
+    const { info } = (await res.json()) as PollResponse;
+    assert.equal(info.length, 1);
+    assert.match(info[0]?.id ?? '', /^manual:/);
+    assert.equal(info[0]?.amount, 10_000);
+    assert.equal(info[0]?.currency, 'IDR');
+    assert.equal(info[0]?.message, 'semangat');
   });
 });
 
@@ -682,7 +682,7 @@ test('concurrent duplicate webhooks and concurrent Roblox polls have zero race c
       )
     );
 
-    const deliveredIds = pollResponses.flatMap((p) => p.donations.map((d) => d.id));
+    const deliveredIds = pollResponses.flatMap((p) => p.info.map((d) => d.id));
     assert.equal(deliveredIds.length, 4);
     assert.equal(new Set(deliveredIds).size, 4);
   });
@@ -766,10 +766,10 @@ test('end-to-end webhook, deduplicated ack, cache-control, overview endpoint, an
     assert.equal(pollRes.status, 200);
     assert.equal(pollRes.headers.get('cache-control'), 'no-store');
     const pollJson = (await pollRes.json()) as PollResponse;
-    const [polled] = pollJson.donations;
+    const [polled] = pollJson.info;
     assert.ok(polled);
     assert.equal(pollJson.count, 1);
-    assert.equal(polled.donorName, 'Siti');
+    assert.equal(polled.username, 'Siti');
     assert.equal(polled.message, 'Semangat evil()terus!');
     assert.equal('donator_email' in polled, false);
 
@@ -1137,7 +1137,7 @@ test('donations are pushed to Roblox once, and polling delivers only what the pu
         const res = await fetch(`${baseUrl}/api/roblox/poll`, {
           headers: { Authorization: `Bearer ${env.ROBLOX_API_KEY}` },
         });
-        return ((await res.json()) as PollResponse).donations.map((d) => d.id);
+        return ((await res.json()) as PollResponse).info.map((d) => d.id);
       };
       const until = async (check: () => boolean | Promise<boolean>) => {
         for (let i = 0; i < 100 && !(await check()); i++) await new Promise((r) => setTimeout(r, 20));
@@ -1149,7 +1149,7 @@ test('donations are pushed to Roblox once, and polling delivers only what the pu
       assert.equal(received.length, 1);
       assert.equal(received[0]?.url, '/cloud/v2/universes/123456:publishMessage');
       assert.equal(received[0]?.key, openCloudKey);
-      assert.equal(received[0]?.body.topic, 'Donation');
+      assert.equal(received[0]?.body.topic, 'Info');
       assert.equal(JSON.parse(received[0]?.body.message ?? '').id, 'saweria:tx-push');
       assert.deepEqual(await poll(), [], 'held while waiting for the game to acknowledge');
 
@@ -1173,7 +1173,7 @@ test('donations are pushed to Roblox once, and polling delivers only what the pu
       assert.equal((await sendTest('Budi_01')).status, 200);
       const testMessage = JSON.parse(received[1]?.body.message ?? '');
       assert.match(testMessage.id, /^test:\S+$/);
-      assert.equal(testMessage.donorName, 'Budi_01');
+      assert.equal(testMessage.username, 'Budi_01');
       assert.equal(testMessage.amount, 0);
       robloxStatus = 403;
       const rejected = await sendTest('Budi_01');
@@ -1256,7 +1256,7 @@ test('Roblox messages stay under 1 KiB without breaking characters', () => {
   );
   assert.ok(Buffer.byteLength(json) <= 1024);
   const parsed = JSON.parse(json);
-  assert.equal(parsed.donorName, donorName);
+  assert.equal(parsed.username, donorName);
   assert.match(parsed.message, /^(🎉)+$/u);
 });
 
@@ -1362,16 +1362,16 @@ test('Trakteer and SociaBuzz donations are verified by token, normalized, and de
     const poll = await fetch(`${baseUrl}/api/roblox/poll`, {
       headers: { Authorization: `Bearer ${env.ROBLOX_API_KEY}` },
     });
-    const { donations } = (await poll.json()) as PollResponse;
+    const { info } = (await poll.json()) as PollResponse;
     assert.deepEqual(
-      donations.map((d) => [d.provider, d.donorName, d.amount, d.currency, d.message]),
+      info.map((d) => [d.provider, d.username, d.amount, d.currency, d.message]),
       [
         ['trakteer', 'Budi', 15000, 'IDR', 'Semangat'],
         ['sociabuzz', 'Siti', 87000, 'IDR', 'Halo'],
         ['sociabuzz', 'Siti', 87000, 'IDR', 'Halo'],
       ]
     );
-    assert.ok(!JSON.stringify(donations).includes('private.example'));
+    assert.ok(!JSON.stringify(info).includes('private.example'));
   });
 });
 
@@ -1489,7 +1489,7 @@ test('polling with players returns only donations naming one of them, without le
         headers: { Authorization: `Bearer ${env.ROBLOX_API_KEY}` },
       });
       if (res.status !== 200) return res.status;
-      return ((await res.json()) as PollResponse).donations.map((d) => d.transactionId);
+      return ((await res.json()) as PollResponse).info.map((d) => d.transactionId);
     };
 
     await give('nobody', 'Hamba Allah', 'semangat');

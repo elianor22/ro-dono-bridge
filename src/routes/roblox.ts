@@ -59,7 +59,8 @@ export function createRobloxRouter({
         return res.json({
           ok: true,
           count: donations.length,
-          donations,
+          // The game script reads the same field names here as in pushed messages.
+          info: donations.map(({ donorName, ...rest }) => ({ ...rest, username: donorName })),
         });
       } catch (err) {
         return next(err);

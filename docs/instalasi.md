@@ -48,7 +48,7 @@ npm run dev
 
 Buka http://localhost:5173, lalu login dengan email dan password admin tadi. Tekan `Ctrl+C` di terminal untuk menghentikannya.
 
-Lanjutkan dengan [menghubungkan Roblox](../README.md#hubungkan-ke-roblox) dan [platform donasi](../README.md#hubungkan-platform-donasi).
+Baca dulu [risiko di Roblox](../README.md#risiko-di-roblox), lalu lanjutkan dengan [menghubungkan Roblox](../README.md#hubungkan-ke-roblox) dan [platform donasi](../README.md#hubungkan-platform-donasi).
 
 ## Kalau ada masalah
 
@@ -75,7 +75,7 @@ Lanjutkan dengan [menghubungkan Roblox](../README.md#hubungkan-ke-roblox) dan [p
 
 5. Tekan **Deploy**.
 6. Buka `https://alamat-kamu.vercel.app/api/health`. Hasilnya harus `{"ok":true,"status":"healthy"}`.
-7. Login ke dashboard di alamat itu. Di halaman **Integrasi**, salin ulang script `DonationBridge` ke game kamu, lalu pasang alamat webhook yang baru di setiap platform donasi.
+7. Login ke dashboard di alamat itu. Di halaman **Integrasi**, salin ulang script `InfoBridge` ke game kamu, lalu pasang alamat webhook yang baru di setiap platform donasi.
 8. Tambahkan secret `ro_dono_bridge_key` untuk game yang sudah live, seperti di [README](../README.md#hubungkan-ke-roblox).
 
 Kalau environment variable diubah, deploy ulang supaya nilainya terpakai.

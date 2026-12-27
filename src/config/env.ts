@@ -224,7 +224,7 @@ const envSchema = z
     ROBLOX_API_KEY: optionalEnv(secretSchema('ROBLOX_API_KEY', 32)),
     ROBLOX_UNIVERSE_ID: optionalEnv(z.string().regex(/^\d{1,20}$/, 'must be a numeric universe ID')),
     ROBLOX_OPEN_CLOUD_KEY: optionalEnv(secretSchema('ROBLOX_OPEN_CLOUD_KEY', 32)),
-    ROBLOX_MESSAGING_TOPIC: z.string().regex(/^[\w-]{1,80}$/).default('Donation'),
+    ROBLOX_MESSAGING_TOPIC: z.string().regex(/^[\w-]{1,80}$/).default('Info'),
 
     ...dbFields,
 

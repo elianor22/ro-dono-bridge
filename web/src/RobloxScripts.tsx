@@ -1,20 +1,21 @@
 import { useState } from 'react';
-import clientScript from '../../roblox/DonationAlert.client.luau?raw';
-import serverScript from '../../roblox/DonationBridge.server.luau?raw';
+import clientScript from '../../roblox/InfoAlert.client.luau?raw';
+import serverScript from '../../roblox/InfoBridge.server.luau?raw';
 import { isPublic } from './publicAddress';
 
 const PLACEHOLDER_URL = 'https://your-bridge.example.com';
+const ROBLOX_RULES_URL = 'https://about.roblox.com/community-standards';
 
 const SCRIPTS = [
   {
-    name: 'DonationBridge',
+    name: 'InfoBridge',
     type: 'Script',
     place: 'ServerScriptService',
     // Studio always uses localhost, so only a public address is worth filling in.
     source: isPublic ? serverScript.replace(PLACEHOLDER_URL, window.location.origin) : serverScript,
   },
   {
-    name: 'DonationAlert',
+    name: 'InfoAlert',
     type: 'LocalScript',
     place: 'StarterPlayer > StarterPlayerScripts',
     source: clientScript,
@@ -38,6 +39,21 @@ export default function RobloxScripts() {
       <h2 className="border-b border-[#E4E2DC] px-3.5 py-3 text-[11px] font-medium uppercase tracking-wider text-[#6E6D68] sm:px-4">
         Script Roblox
       </h2>
+      <p className="border-b border-[#E4E2DC] bg-amber-50 px-3.5 py-3 text-xs text-amber-900 sm:px-4">
+        <strong className="font-semibold">Pahami risikonya sebelum memasang.</strong> Menampilkan
+        donasi dari luar Roblox di dalam game bisa dianggap melanggar{' '}
+        <a
+          href={ROBLOX_RULES_URL}
+          target="_blank"
+          rel="noreferrer"
+          className="underline underline-offset-2"
+        >
+          aturan Roblox
+        </a>
+        , dan game atau akunmu bisa kena sanksi. Aplikasi ini hanya perantara dan tidak disetujui
+        oleh Roblox. Jangan memberi imbalan untuk donasi, dan jangan menaruh link, QR, atau nama
+        platform donasi di dalam game.
+      </p>
       <div className="space-y-3 px-3.5 py-3 text-xs text-[#6E6D68] sm:px-4">
         <p>
           Di Studio, buka File &gt; Experience Settings &gt; Security, lalu aktifkan Allow HTTP
@@ -72,7 +88,7 @@ export default function RobloxScripts() {
         {isPublic ? null : (
           <p>
             Script ini baru bisa dipakai di Studio. Sebelum game dirilis, deploy aplikasi ini, lalu
-            salin ulang DonationBridge dari dashboard versi online. Alamatnya terisi otomatis di sana.
+            salin ulang InfoBridge dari dashboard versi online. Alamatnya terisi otomatis di sana.
           </p>
         )}
         {notice ? (

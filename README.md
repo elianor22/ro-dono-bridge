@@ -2,6 +2,8 @@
 
 Menampilkan donasi Saweria, Trakteer, dan SociaBuzz langsung di dalam game Roblox, lengkap dengan dashboard admin dan halaman donasi. Gratis dan open source (MIT).
 
+> **Baca dulu [risiko di Roblox](#risiko-di-roblox).** Menampilkan donasi dari luar Roblox di dalam game bisa dianggap melanggar aturan Roblox.
+
 ## Yang dibutuhkan
 
 - [Node.js](https://nodejs.org) 22 atau lebih baru
@@ -24,6 +26,26 @@ Setelah itu buka http://localhost:5173, login, lalu ikuti **Langkah memulai** di
 **Cara singkat:** setelah clone, klik dua kali `start.cmd` di Windows, atau jalankan `sh start.sh` di Mac dan Linux. Script ini menginstall, menjalankan setup, mem-build, lalu menyalakan aplikasi di http://localhost:3000. Langkah yang sudah selesai dilewati, jadi pakai script yang sama setiap kali ingin menyalakannya.
 
 Baru pertama kali, atau ada pesan error? Ikuti [panduan instalasi](docs/instalasi.md).
+
+## Risiko di Roblox
+
+ro-dono-bridge hanya perantara: meneruskan data donasi dari platform ke game kamu. Project ini tidak berafiliasi dengan Roblox dan tidak disetujui oleh Roblox. Pemilik game bertanggung jawab atas game dan akunnya sendiri.
+
+[Community Standards Roblox](https://about.roblox.com/community-standards) antara lain melarang:
+
+- mengakali sistem pembayaran Roblox, termasuk dengan memberi imbalan tidak langsung;
+- mengarahkan pemain ke situs atau layanan di luar Roblox, kecuali lewat fitur Social Links resmi.
+
+Aturan itu tidak menyebut alert donasi secara khusus, jadi keputusannya ada di moderator Roblox. Alert yang menampilkan nama donatur dan nominal bisa dianggap imbalan atas pembayaran di luar Roblox. Akibatnya bisa sampai game diturunkan atau akun kena sanksi.
+
+Kalau tetap memakainya:
+
+- Jangan memberi item, rank, atau keuntungan lain di game sebagai balasan donasi.
+- Jangan menaruh link, QR, nama platform donasi, atau alamat `/donate` di dalam game.
+- Jangan menghapus filter teks di script `InfoBridge`.
+- Baca aturan terbaru di situs Roblox, karena bisa berubah kapan saja.
+
+Langkah di atas mengurangi risiko, bukan menghilangkannya. Cara yang diizinkan Roblox untuk menerima dukungan di dalam game adalah transaksi Robux, asal jelas bahwa pemain tidak mendapat imbalan apa pun.
 
 ## Hubungkan ke Roblox
 
@@ -71,7 +93,7 @@ Paket gratis punya batas:
 - **Vercel Hobby** hanya untuk pemakaian pribadi dan non-komersial. Baca [ketentuannya](https://vercel.com/docs/limits/fair-use-guidelines) sebelum memakainya untuk menerima donasi. Kuotanya cukup untuk sekitar 3 server game yang menyala terus.
 - **Render Free** tertidur setelah 15 menit tanpa pengunjung, jadi donasi bisa terlambat atau gagal diterima.
 
-Setelah online, salin ulang script `DonationBridge` dan alamat webhook dari dashboard versi online. Langkah lengkapnya ada di [panduan instalasi](docs/instalasi.md#deploy-ke-vercel).
+Setelah online, salin ulang script `InfoBridge` dan alamat webhook dari dashboard versi online. Langkah lengkapnya ada di [panduan instalasi](docs/instalasi.md#deploy-ke-vercel).
 
 ## Perbarui
 

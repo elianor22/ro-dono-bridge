@@ -1,12 +1,5 @@
 --!strict
--- Receives donations from ro-dono-bridge. Place in ServerScriptService.
---
--- Only the server where the donor is playing shows an alert. The donor is recognized by their Roblox
--- username, given as the donor name or as "@username" in the message. Every server receives the
--- MessagingService push, but servers without that player ignore it.
---
--- The push can be missed, so each server also polls for donations of its own players. Those stay in
--- the bridge until a server confirms them, so a donor who joins later still gets their alert.
+-- Place in ServerScriptService.
 --
 -- Setup: allow HTTP requests, set PUBLIC_URL, and add the key from the dashboard (Pengaturan > Buat key)
 -- as the secret below.
@@ -21,16 +14,16 @@ local TextService = game:GetService("TextService")
 local PUBLIC_URL = "https://your-bridge.example.com"
 local STUDIO_URL = "http://localhost:3000" -- The bridge running on this computer.
 local SECRET_NAME = "ro_dono_bridge_key"
-local TOPIC = "Donation" -- Must match ROBLOX_MESSAGING_TOPIC.
+local TOPIC = "Info" -- Must match ROBLOX_MESSAGING_TOPIC.
 local POLL_INTERVAL = 10
 local ACK_INTERVAL = 2
 -- Limits of the bridge API.
 local MAX_ACK_BATCH = 50
 local MAX_POLL_PLAYERS = 100
 
-type Donation = {
+type Info = {
 	id: string,
-	donorName: string,
+	username: string,
 	amount: number,
 	currency: string,
 	message: string,
@@ -40,15 +33,15 @@ local bridgeUrl = if RunService:IsStudio() then STUDIO_URL else PUBLIC_URL
 local shown: { [string]: boolean } = {}
 local pendingAcks: { [string]: boolean } = {}
 
-local donationReceived = Instance.new("RemoteEvent")
-donationReceived.Name = "DonationReceived"
-donationReceived.Parent = ReplicatedStorage
+local infoReceived = Instance.new("RemoteEvent")
+infoReceived.Name = "InfoReceived"
+infoReceived.Parent = ReplicatedStorage
 
 local hasSecret, secret = pcall(function()
 	return HttpService:GetSecret(SECRET_NAME)
 end)
 if not hasSecret then
-	error(`[DonationBridge] Secret "{SECRET_NAME}" not found. In Studio, add it under Experience Settings > Security > Local Secrets`)
+	error(`[InfoBridge] Secret "{SECRET_NAME}" not found. In Studio, add it under Experience Settings > Security > Local Secrets`)
 end
 local authorization = secret:AddPrefix("Bearer ")
 
@@ -69,7 +62,7 @@ local function request(method: string, path: string, body: string?): any
 		return HttpService:JSONDecode(response.Body)
 	end)
 	if not ok then
-		warn(`[DonationBridge] {method} {path} failed: {result}`)
+		warn(`[InfoBridge] {method} {path} failed: {result}`)
 		return nil
 	end
 	return result
@@ -87,10 +80,10 @@ local function getReadyPlayers(): { Player }
 end
 
 -- Must stay equivalent to playerPatterns() in the bridge.
-local function findDonor(donation: Donation): Player?
+local function findInfoPlayer(info: Info): Player?
 	local names: { [string]: boolean } = {}
-	names[string.gsub(string.lower(donation.donorName), "^@", "")] = true
-	for name in string.gmatch(string.lower(donation.message), "@([%w_]+)") do
+	names[string.gsub(string.lower(info.username), "^@", "")] = true
+	for name in string.gmatch(string.lower(info.message), "@([%w_]+)") do
 		names[name] = true
 	end
 	for _, player in getReadyPlayers() do
@@ -102,33 +95,33 @@ local function findDonor(donation: Donation): Player?
 end
 
 -- Returns an empty string when filtering fails: unfiltered text must never be shown.
-local function filterMessage(message: string, donor: Player): string
+local function filterMessage(message: string, player: Player): string
 	if message == "" then
 		return ""
 	end
 	local ok, filtered = pcall(function()
-		return TextService:FilterStringAsync(message, donor.UserId):GetNonChatStringForBroadcastAsync()
+		return TextService:FilterStringAsync(message, player.UserId):GetNonChatStringForBroadcastAsync()
 	end)
 	return if ok then filtered else ""
 end
 
--- Shows the donation if its donor is here. Otherwise it is left for the donor's own server.
-local function deliver(donation: Donation)
-	local donor = findDonor(donation)
-	if not donor then
+-- Shows the info if its player is here. Otherwise it is left for the server that player is on.
+local function deliver(info: Info)
+	local player = findInfoPlayer(info)
+	if not player then
 		return
 	end
-	if not shown[donation.id] then
-		shown[donation.id] = true
-		donationReceived:FireAllClients({
-			-- The player's own name needs no filtering, unlike the name typed on the donation site.
-			donorName = donor.DisplayName,
-			amount = donation.amount,
-			currency = donation.currency,
-			message = filterMessage(donation.message, donor),
+	if not shown[info.id] then
+		shown[info.id] = true
+		infoReceived:FireAllClients({
+			-- The player's own name needs no filtering.
+			username = player.DisplayName,
+			amount = info.amount,
+			currency = info.currency,
+			message = filterMessage(info.message, player),
 		})
 	end
-	pendingAcks[donation.id] = true
+	pendingAcks[info.id] = true
 end
 
 -- Ids stay pending until the bridge confirms them, so a failed request is retried on the next flush.
@@ -150,25 +143,25 @@ local function flushAcks()
 	end
 end
 
-local function isDonation(value: any): boolean
+local function isInfo(value: any): boolean
 	return type(value) == "table"
 		and type(value.id) == "string"
 		and #value.id <= 160
 		and string.match(value.id, "^[%l%d_-]+:%S+$") ~= nil
-		and type(value.donorName) == "string"
+		and type(value.username) == "string"
 		and type(value.amount) == "number"
 		and type(value.currency) == "string"
 		and type(value.message) == "string"
 end
 
 local function onMessage(message: { Data: any, Sent: number })
-	local ok, donation = pcall(function(): any
+	local ok, info = pcall(function(): any
 		return HttpService:JSONDecode(message.Data)
 	end)
-	if ok and isDonation(donation) then
-		deliver(donation)
+	if ok and isInfo(info) then
+		deliver(info)
 	else
-		warn("[DonationBridge] Ignored malformed message")
+		warn("[InfoBridge] Ignored malformed message")
 	end
 end
 
@@ -183,8 +176,8 @@ local function pollOnce()
 		local last = math.min(first + MAX_POLL_PLAYERS - 1, #names)
 		local result = request("GET", `/api/roblox/poll?players={table.concat(names, ",", first, last)}`)
 		if result then
-			for _, donation in result.donations do
-				deliver(donation)
+			for _, info in result.info do
+				deliver(info)
 			end
 		end
 	end
@@ -200,7 +193,7 @@ if not RunService:IsStudio() then
 			if ok then
 				break
 			end
-			warn(`[DonationBridge] Subscribe failed, retrying: {err}`)
+			warn(`[InfoBridge] Subscribe failed, retrying: {err}`)
 			task.wait(5)
 		end
 	end)

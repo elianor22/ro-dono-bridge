@@ -1,5 +1,5 @@
 --!strict
--- Shows donation alerts one at a time. Place in StarterPlayer > StarterPlayerScripts.
+-- Shows alerts one at a time. Place in StarterPlayer > StarterPlayerScripts.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -11,14 +11,14 @@ local VISIBLE_POSITION = UDim2.new(0.5, 0, 0, 12)
 local HIDDEN_POSITION = UDim2.new(0.5, 0, 0, -240)
 
 type Alert = {
-	donorName: string,
+	username: string,
 	amount: number,
 	currency: string,
 	message: string,
 }
 
 local gui = Instance.new("ScreenGui")
-gui.Name = "DonationAlert"
+gui.Name = "InfoAlert"
 gui.ResetOnSpawn = false
 gui.DisplayOrder = 10
 gui.Enabled = false
@@ -96,7 +96,7 @@ local function showNext()
 	showing = true
 	while #queue > 0 do
 		local alert = table.remove(queue, 1) :: Alert
-		titleLabel.Text = `{alert.donorName} berdonasi`
+		titleLabel.Text = `Info dari {alert.username}`
 		amountLabel.Text = formatAmount(alert.amount, alert.currency)
 		messageLabel.Text = alert.message
 		messageLabel.Visible = alert.message ~= ""
@@ -109,8 +109,8 @@ local function showNext()
 	showing = false
 end
 
-local donationReceived = ReplicatedStorage:WaitForChild("DonationReceived") :: RemoteEvent
-donationReceived.OnClientEvent:Connect(function(alert: Alert)
+local infoReceived = ReplicatedStorage:WaitForChild("InfoReceived") :: RemoteEvent
+infoReceived.OnClientEvent:Connect(function(alert: Alert)
 	table.insert(queue, alert)
 	if not showing then
 		showNext()

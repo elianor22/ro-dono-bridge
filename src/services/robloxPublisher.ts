@@ -47,10 +47,10 @@ function publishErrorFor(status: number): PublishError {
 
 /** Serializes only what the game displays, shortening the donor message if it would not fit. */
 export function buildRobloxMessage(donation: NormalizedDonation): string {
-  const { id, donorName, amount, currency } = donation;
+  const { id, donorName: username, amount, currency } = donation;
   const chars = Array.from(donation.message);
   for (;;) {
-    const json = JSON.stringify({ id, donorName, amount, currency, message: chars.join('') });
+    const json = JSON.stringify({ id, username, amount, currency, message: chars.join('') });
     if (chars.length === 0 || Buffer.byteLength(json) <= MAX_MESSAGE_BYTES) {
       return json;
     }
