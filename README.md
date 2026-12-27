@@ -85,7 +85,7 @@ npm run setup
 
 - **Alert lebih cepat.** Secara default game mengecek donasi baru setiap 10 detik. Isi **Universe ID** dan **Open Cloud key** di **Pengaturan** supaya donasi langsung dikirim ke game.
 - **Simpan riwayat lebih lama.** Donasi yang lebih lama dari 30 hari dihapus otomatis, termasuk yang belum tampil di game. Ubah dengan `DB_RETENTION_DAYS` di `.env`, paling lama 365.
-- **Pengaturan lain** ada di [.env.example](.env.example). Semuanya punya nilai default.
+- **Pengaturan lain** ada di [.env.example](.env.example). Opsi lanjutan untuk developer ada di [src/config/env.ts](src/config/env.ts). Semuanya punya nilai default.
 - **Tambah admin:** `npm run admin:create`
 
 ## Kontak
