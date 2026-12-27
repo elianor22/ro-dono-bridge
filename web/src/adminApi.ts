@@ -13,7 +13,7 @@ export async function adminRequest<T>(path: string, body?: object): Promise<T> {
   });
   const result = await res.json().catch(() => null);
   if (!res.ok || !result) {
-    throw new Error(typeof result?.error === 'string' ? result.error : 'Request failed');
+    throw new Error(typeof result?.error === 'string' ? result.error : 'Permintaan gagal. Coba lagi.');
   }
   return result;
 }

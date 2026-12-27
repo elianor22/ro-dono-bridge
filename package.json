@@ -6,7 +6,7 @@
   "type": "module",
   "main": "dist/index.js",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.0.0"
   },
   "scripts": {
     "setup": "tsx scripts/setup.ts",
@@ -28,6 +28,7 @@
     "web:install": "npm --prefix web install"
   },
   "dependencies": {
+    "@vercel/functions": "^4.0.8",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "express-rate-limit": "^7.5.0",

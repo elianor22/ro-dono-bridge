@@ -1,13 +1,28 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { adminRequest } from './adminApi';
+import type { SettingsSummary } from './Settings';
 
 const BUTTON =
   'min-h-9 shrink-0 cursor-pointer rounded-md border border-[#D4D2CC] bg-white px-3 text-xs font-medium text-[#141413] transition-colors hover:bg-[#EFECE6] disabled:cursor-not-allowed disabled:opacity-50';
 
 export default function RobloxTest() {
   const [username, setUsername] = useState('');
+  // Without both settings, only polling can deliver a test.
+  const [canPush, setCanPush] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ error: boolean; text: string } | null>(null);
+
+  // Starts with the username saved in Settings, unless something was typed already.
+  useEffect(() => {
+    adminRequest<{ settings: SettingsSummary }>('/settings').then(
+      ({ settings }) => {
+        setUsername((typed) => typed || (settings.testUsername ?? ''));
+        setCanPush(Boolean(settings.universeId) && settings.hasOpenCloudKey);
+      },
+      () => {}
+    );
+  }, []);
+
   const player = username.trim().replace(/^@/, '');
 
   const sendTest = async (via: 'push' | 'poll') => {
@@ -19,11 +34,11 @@ export default function RobloxTest() {
         error: false,
         text:
           via === 'push'
-            ? `Roblox accepted the message. The alert shows if ${player} is in a live game server.`
-            : `Queued. The alert shows within about 10 seconds, or once ${player} joins the game.`,
+            ? `Diterima Roblox. Alert tampil kalau ${player} sedang ada di game yang live.`
+            : `Terkirim. Alert tampil sekitar 10 detik lagi, atau saat ${player} masuk ke game.`,
       });
     } catch (err) {
-      setNotice({ error: true, text: err instanceof Error ? err.message : 'Request failed' });
+      setNotice({ error: true, text: err instanceof Error ? err.message : 'Permintaan gagal. Coba lagi.' });
     } finally {
       setBusy(false);
     }
@@ -32,17 +47,17 @@ export default function RobloxTest() {
   return (
     <section className="rounded-lg border border-[#E4E2DC] bg-white">
       <h2 className="border-b border-[#E4E2DC] px-3.5 py-3 text-[11px] font-medium uppercase tracking-wider text-[#6E6D68] sm:px-4">
-        Roblox test alert
+        Tes alert
       </h2>
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          void sendTest('push');
+          void sendTest('poll');
         }}
         className="space-y-1.5 px-3.5 py-3 sm:px-4"
       >
         <label htmlFor="roblox-username" className="block text-xs text-[#6E6D68]">
-          Roblox username of a player in the game
+          Username Roblox pemain yang sedang ada di game (boleh lewat Play di Studio)
         </label>
         <div className="flex flex-col gap-2 sm:flex-row">
           <input
@@ -60,16 +75,18 @@ export default function RobloxTest() {
             disabled={busy || !player}
             className={BUTTON}
           >
-            Send via MessagingService
+            Kirim tes
           </button>
-          <button
-            type="button"
-            disabled={busy || !player}
-            onClick={() => void sendTest('poll')}
-            className={BUTTON}
-          >
-            Send via polling
-          </button>
+          {canPush ? (
+            <button
+              type="button"
+              disabled={busy || !player}
+              onClick={() => void sendTest('push')}
+              className={BUTTON}
+            >
+              Tes jalur cepat (game live)
+            </button>
+          ) : null}
         </div>
         {notice ? (
           <p

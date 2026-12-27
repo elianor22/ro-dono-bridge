@@ -1,10 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'dotenv';
-import { isNonPlaceholderSecret, loadDbEnv } from '../src/config/env.js';
+import { loadDbEnv } from '../src/config/env.js';
 import { createDbClient, verifyDbConnection } from '../src/db/client.js';
 import { createAdmin } from './lib/admin.js';
 import { createPrompt } from './lib/prompt.js';
@@ -140,9 +139,6 @@ try {
       changes.SUPABASE_URL ?? env.SUPABASE_URL ?? connection.supabaseUrl
     );
   }
-  if (!env.ROBLOX_API_KEY || !isNonPlaceholderSecret(env.ROBLOX_API_KEY)) {
-    changes.ROBLOX_API_KEY = crypto.randomBytes(32).toString('hex');
-  }
 
   if (Object.keys(changes).length > 0) {
     fs.writeFileSync(envPath, updateEnvText(text, changes), { mode: 0o600 });
@@ -172,9 +168,10 @@ try {
   console.log(`
 Setup finished. Next:
   1. npm run dev, then open http://localhost:5173 and sign in
-  2. Open the Integration page: add your donation platforms and copy the Roblox scripts
+  2. Follow "Langkah memulai" on the dashboard: the key for your game, the Roblox scripts,
+     and your donation platforms
 
-The Roblox secret is ROBLOX_API_KEY in .env. Never share that file.`);
+.env holds your database password. Never share that file.`);
 } catch (err) {
   console.error(`\n${err instanceof Error ? err.message : err}`);
   process.exitCode = 1;

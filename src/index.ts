@@ -20,6 +20,7 @@ import { ProviderRegistry } from './providers/index.js';
 import { createAdminRouter } from './routes/admin.js';
 import { createRobloxRouter } from './routes/roblox.js';
 import { createWebhookRouter } from './routes/webhook.js';
+import { createCleanup } from './services/cleanup.js';
 import { DbIdempotencyStore } from './services/dbIdempotency.js';
 import { DbDonationQueue } from './services/dbQueue.js';
 import { IdempotencyStore } from './services/idempotency.js';
@@ -30,12 +31,23 @@ import {
   type ProviderStore,
 } from './services/providerStore.js';
 import { DonationQueue } from './services/queue.js';
-import { createRobloxPublisher, createRobloxSender } from './services/robloxPublisher.js';
+import {
+  createRobloxPublisher,
+  createRobloxSender,
+  type SendToRoblox,
+} from './services/robloxPublisher.js';
+import {
+  DbSettingsStore,
+  hashKey,
+  MemorySettingsStore,
+  SettingsService,
+  type SettingsStore,
+} from './services/settings.js';
 import type { AnyDonationQueue, AnyIdempotencyStore, StorageInfo } from './types.js';
 import { errorMessage } from './utils/errors.js';
+import { findProjectFile } from './utils/projectFile.js';
 
 const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 export interface CreateAppOptions {
   webDistDir?: string;
@@ -43,12 +55,13 @@ export interface CreateAppOptions {
   lookupRole?: LookupRole;
   robloxApiUrl?: string;
   providerStore?: ProviderStore;
+  settingsStore?: SettingsStore;
 }
 
 /**
  * Builds the configured Express application without binding a port.
  * Supports dependency injection (`options.db`, `options.lookupRole`, `options.robloxApiUrl`,
- * `options.providerStore`) for tests.
+ * `options.providerStore`, `options.settingsStore`) for tests.
  */
 export async function createApp(env: AppEnv, options: CreateAppOptions = {}) {
   const app = express();
@@ -62,6 +75,7 @@ export async function createApp(env: AppEnv, options: CreateAppOptions = {}) {
   const storageInfo: StorageInfo = {
     mode: env.STORAGE_MODE,
     dialect: env.DB_RESOLVED_CLIENT,
+    retentionDays: env.STORAGE_MODE === 'database' ? env.DB_RETENTION_DAYS : null,
   };
 
   if (env.STORAGE_MODE === 'database') {
@@ -100,13 +114,22 @@ export async function createApp(env: AppEnv, options: CreateAppOptions = {}) {
     });
   }
 
-  // Provider secrets live in Supabase Vault, so like profiles they need Supabase Postgres.
+  // Settings and provider secrets use Supabase Vault, so like profiles they need Supabase Postgres.
   const providerStore =
     options.providerStore ??
     (db && env.DB_RESOLVED_CLIENT === 'pg' ? new DbProviderStore(db) : new MemoryProviderStore());
   const providers = new ProviderRegistry(providerStore, { maxAgeMs: env.WEBHOOK_MAX_AGE_MS });
+  const settings = new SettingsService(
+    options.settingsStore ??
+      (db && env.DB_RESOLVED_CLIENT === 'pg' ? new DbSettingsStore(db) : new MemorySettingsStore()),
+    {
+      robloxKeyHash: env.ROBLOX_API_KEY ? hashKey(env.ROBLOX_API_KEY) : null,
+      universeId: env.ROBLOX_UNIVERSE_ID ?? null,
+      openCloudKey: env.ROBLOX_OPEN_CLOUD_KEY ?? null,
+    }
+  );
   const rateLimiters = createRateLimiters();
-  const requireRobloxAuth = createAuthMiddleware(env.ROBLOX_API_KEY);
+  const requireRobloxAuth = createAuthMiddleware(async () => (await settings.get()).robloxKeyHash);
   // Profiles only exist in Supabase Postgres; other storage modes have no admins.
   const lookupRole: LookupRole =
     options.lookupRole ??
@@ -116,16 +139,18 @@ export async function createApp(env: AppEnv, options: CreateAppOptions = {}) {
     lookupRole,
   });
 
-  const sendToRoblox =
-    env.ROBLOX_UNIVERSE_ID && env.ROBLOX_OPEN_CLOUD_KEY
+  /** Null while the universe ID or Open Cloud key is missing. */
+  const getSender = async (): Promise<SendToRoblox | null> => {
+    const { universeId, openCloudKey } = await settings.get();
+    return universeId && openCloudKey
       ? createRobloxSender({
-          universeId: env.ROBLOX_UNIVERSE_ID,
-          apiKey: env.ROBLOX_OPEN_CLOUD_KEY,
+          universeId,
+          apiKey: openCloudKey,
           topic: env.ROBLOX_MESSAGING_TOPIC,
           baseUrl: options.robloxApiUrl,
         })
       : null;
-  const publish = sendToRoblox && createRobloxPublisher(sendToRoblox, queue);
+  };
 
   // Public liveness check (rate-limited, strict empty query, no sensitive metadata)
   app.get(
@@ -151,13 +176,31 @@ export async function createApp(env: AppEnv, options: CreateAppOptions = {}) {
     }
   );
 
+  // What the dashboard needs to sign in. Both values are public by design; serving them at runtime
+  // means one build works for every Supabase project.
+  app.get(
+    '/api/config',
+    rateLimiters.publicEndpoint,
+    validateRequest({ query: emptyQuerySchema, errorMessage: 'Unexpected query parameters' }),
+    (_req, res) => {
+      res.json({
+        supabaseUrl: env.SUPABASE_URL,
+        supabasePublishableKey: env.SUPABASE_PUBLISHABLE_KEY,
+      });
+    }
+  );
+
   app.use(
     '/api/webhook',
     createWebhookRouter({
       providers,
       idempotency,
       queue,
-      publish,
+      getPublisher: async () => {
+        const send = await getSender();
+        return send && createRobloxPublisher(send, queue);
+      },
+      cleanup: createCleanup(queue, idempotency),
       rateLimiter: rateLimiters.webhook,
     })
   );
@@ -177,8 +220,9 @@ export async function createApp(env: AppEnv, options: CreateAppOptions = {}) {
       queue,
       idempotency,
       providers,
+      settings,
       storageInfo,
-      sendToRoblox,
+      getSender,
       rateLimiter: rateLimiters.admin,
       authFailureLimiter: rateLimiters.adminAuthFailure,
       requireAuth: requireAdminAuth,
@@ -189,12 +233,13 @@ export async function createApp(env: AppEnv, options: CreateAppOptions = {}) {
   app.use('/api', apiNotFoundHandler);
 
   // Serve built Vite + React dashboard securely after all /api/* routes
-  const distDir = path.resolve(options.webDistDir || path.resolve(__dirname, '..', 'web', 'dist'));
-  const indexHtmlPath = path.resolve(distDir, 'index.html');
+  const indexHtmlPath = options.webDistDir
+    ? path.resolve(options.webDistDir, 'index.html')
+    : findProjectFile('web/dist/index.html');
 
-  if (fs.existsSync(indexHtmlPath)) {
+  if (indexHtmlPath && fs.existsSync(indexHtmlPath)) {
     app.use(
-      express.static(distDir, {
+      express.static(path.dirname(indexHtmlPath), {
         index: false,
         dotfiles: 'ignore',
       })
@@ -222,14 +267,18 @@ export async function createApp(env: AppEnv, options: CreateAppOptions = {}) {
   };
 }
 
-function isMainModule(): boolean {
+/** True when this file is the program itself, not imported by a test. Vercel loads it as a module. */
+function isEntryPoint(): boolean {
+  if (process.env.VERCEL) {
+    return true;
+  }
   if (!process.argv[1]) {
     return false;
   }
   return path.resolve(process.argv[1]) === __filename;
 }
 
-if (isMainModule()) {
+if (isEntryPoint()) {
   const env = loadEnv(process.env, { exitOnError: true });
 
   let appInstance: Awaited<ReturnType<typeof createApp>>;
@@ -242,38 +291,21 @@ if (isMainModule()) {
 
   const { app, services } = appInstance;
 
-  // Periodic cleanup of expired retention rows and idempotency keys
-  let cleanupTimer: NodeJS.Timeout | null = null;
-  if (env.STORAGE_MODE === 'database') {
-    cleanupTimer = setInterval(async () => {
-      try {
-        if ('cleanupExpired' in services.queue) {
-          await services.queue.cleanupExpired();
-        }
-        await services.idempotency.cleanupExpired();
-      } catch (err) {
-        console.error('[Cleanup Error]', errorMessage(err));
-      }
-    }, 60 * 60 * 1000);
-    cleanupTimer.unref();
-  }
-
   const server = app.listen(env.PORT, env.HOST, () => {
     const storageLabel =
       services.storageInfo.mode === 'database'
         ? `db:${services.storageInfo.dialect}`
         : 'memory';
 
+    // Browsers on Windows cannot open 0.0.0.0, which means every address of this computer.
+    const host = env.HOST === '0.0.0.0' ? 'localhost' : env.HOST;
     console.log(
-      `[ro-dono-bridge] Listening on http://${env.HOST}:${env.PORT} (${env.NODE_ENV}) | Storage: ${storageLabel} | Roblox: ${env.ROBLOX_UNIVERSE_ID ? 'push + polling' : 'polling'}`
+      `[ro-dono-bridge] Listening on http://${host}:${env.PORT} (${env.NODE_ENV}) | Storage: ${storageLabel}`
     );
   });
 
   const shutdown = (signal: NodeJS.Signals) => {
     console.log(`[ro-dono-bridge] Received ${signal}, shutting down gracefully...`);
-    if (cleanupTimer) {
-      clearInterval(cleanupTimer);
-    }
     server.close(async () => {
       if (services.db) {
         await services.db.destroy().catch(() => {});

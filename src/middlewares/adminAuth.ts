@@ -42,7 +42,7 @@ async function verifyUserId(
       return null;
     }
     console.error('[Admin Auth] Could not load Supabase signing keys:', err);
-    throw new AppError(503, 'Login service is temporarily unavailable');
+    throw new AppError(503, 'Layanan login sedang tidak bisa dihubungi. Coba lagi sebentar');
   }
 }
 

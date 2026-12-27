@@ -10,7 +10,7 @@ import {
 } from '../middlewares/validate.js';
 import type { AnyDonationQueue } from '../types.js';
 
-const DONATION_ID_RE = /^[a-z0-9_-]{1,32}:[^\u0000-\u001F\u007F\s]{1,128}$/;
+export const DONATION_ID_RE = /^[a-z0-9_-]{1,32}:[^\u0000-\u001F\u007F\s]{1,128}$/;
 
 const pollQuerySchema = z
   .object({

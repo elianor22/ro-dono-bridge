@@ -1,0 +1,12 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "express",
+  "buildCommand": "npm run build",
+  "regions": ["sin1"],
+  "functions": {
+    "server.js": {
+      "includeFiles": "{certs/supabase-ca.crt,web/dist/index.html}",
+      "maxDuration": 30
+    }
+  }
+}

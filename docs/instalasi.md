@@ -1,11 +1,11 @@
 # Panduan instalasi
 
-Dari clone sampai dashboard terbuka di komputermu. Bagian terakhir membahas deploy ke Vercel, yang masih berupa draft.
+Dari clone sampai dashboard terbuka di komputermu. Bagian terakhir membahas deploy ke Vercel.
 
 ## 1. Siapkan dulu
 
 - [Git](https://git-scm.com/downloads)
-- [Node.js](https://nodejs.org) 20 atau lebih baru. Cek dengan `node -v`.
+- [Node.js](https://nodejs.org) 22 atau lebih baru. Cek dengan `node -v`.
 - Project [Supabase](https://supabase.com/dashboard) yang baru dan masih kosong. Simpan password database yang kamu buat di sana.
 
 ## 2. Clone dan install
@@ -38,7 +38,7 @@ Setelah itu setup membuat file `.env`, tabel database, dan akun admin, lalu meng
 
 Kalau berhenti di tengah jalan, jalankan `npm run setup` lagi. Pengaturan yang sudah tersimpan tidak ditanyakan ulang.
 
-> **Jangan bagikan file `.env`.** Isinya password database dan kunci rahasia untuk game kamu.
+> **Jangan bagikan file `.env`.** Isinya password database kamu.
 
 ## 4. Buka dashboard
 
@@ -60,33 +60,22 @@ Lanjutkan dengan [menghubungkan Roblox](../README.md#hubungkan-ke-roblox) dan [p
 | `Invalid environment configuration` | File `.env` belum ada atau belum lengkap. Jalankan `npm run setup`. |
 | `Port 3000 is already in use` | Port itu dipakai program lain, atau aplikasi ini masih jalan di terminal lain. Tutup dulu. Hal yang sama berlaku untuk port 5173. |
 
-## Deploy ke Vercel (draft, belum diuji)
+## Deploy ke Vercel
 
-> **Belum bisa dipakai.** Kode yang sekarang dibuat untuk server Node.js yang menyala terus, sedangkan Vercel menjalankan aplikasi sebagai function. Langkah di bawah belum pernah dicoba. Untuk sekarang, pakai hosting Node.js dan ikuti [bagian Deploy di README](../README.md#deploy).
-
-Yang harus didukung kode lebih dulu:
-
-- Server bisa dijalankan sebagai Vercel Function.
-- Dashboard disajikan dari folder `public/`.
-- Donasi tetap terkirim ke Roblox setelah webhook dijawab.
-- Data lama dibersihkan lewat jadwal Vercel.
-
-Setelah itu didukung, langkahnya kira-kira seperti ini:
+> **Cek dulu paketnya.** Paket gratis (Hobby) hanya untuk pemakaian pribadi dan non-komersial. Baca [ketentuannya](https://vercel.com/docs/limits/fair-use-guidelines) sebelum memakainya untuk menerima donasi. Pilihan hosting lain ada di [README](../README.md#deploy).
 
 1. Selesaikan langkah 1 sampai 4 di komputermu. Tabel database dan akun admin dibuat oleh `npm run setup`, bukan oleh Vercel.
 2. Fork repo ini ke akun GitHub kamu.
-3. Di Vercel, buat project baru dan import repo hasil fork tadi.
-4. Sebelum menekan **Deploy**, isi environment variable berikut:
+3. Di Vercel, buat project baru dan import repo hasil fork tadi. Pengaturan build tidak perlu diubah.
+4. Sebelum menekan **Deploy**, isi tiga environment variable ini dengan nilai dari file `.env`:
 
-   | Nama | Nilai |
-   | --- | --- |
-   | `SUPABASE_URL` | Salin dari `.env` |
-   | `SUPABASE_PUBLISHABLE_KEY` | Salin dari `.env` |
-   | `DATABASE_URL` | Salin dari `.env` |
-   | `ROBLOX_API_KEY` | Salin dari `.env` |
-   | `TRUST_PROXY` | `1` |
+   - `SUPABASE_URL`
+   - `SUPABASE_PUBLISHABLE_KEY`
+   - `DATABASE_URL`
 
-5. Tekan **Deploy**. Deploy pertama langsung menjadi versi production.
+5. Tekan **Deploy**.
 6. Buka `https://alamat-kamu.vercel.app/api/health`. Hasilnya harus `{"ok":true,"status":"healthy"}`.
-7. Login ke dashboard di alamat itu. Di halaman **Integration**, salin ulang script `DonationBridge` dan alamat webhook, karena alamatnya sudah berubah.
+7. Login ke dashboard di alamat itu. Di halaman **Integrasi**, salin ulang script `DonationBridge` ke game kamu, lalu pasang alamat webhook yang baru di setiap platform donasi.
 8. Tambahkan secret `ro_dono_bridge_key` untuk game yang sudah live, seperti di [README](../README.md#hubungkan-ke-roblox).
+
+Kalau environment variable diubah, deploy ulang supaya nilainya terpakai.

@@ -8,6 +8,8 @@ export type DbDialect = 'pg' | 'mysql2';
 export interface StorageInfo {
   mode: 'database' | 'memory';
   dialect: DbDialect | null;
+  /** Donations older than this are deleted; null when nothing is kept after a restart. */
+  retentionDays: number | null;
 }
 
 export type AnyDonationQueue = DonationQueue | DbDonationQueue;
@@ -44,6 +46,17 @@ export interface SecurityLogEntry {
 }
 
 export type LogEntry = DonationLogEntry | SecurityLogEntry;
+
+/** A donation the game has not shown yet. */
+export interface WaitingDonation {
+  id: string;
+  provider: string;
+  donorName: string;
+  amount: number;
+  currency: string;
+  message: string;
+  receivedAt: string;
+}
 
 export interface AckResult {
   acknowledged: number;

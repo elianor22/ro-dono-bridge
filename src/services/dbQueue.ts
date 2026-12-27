@@ -8,9 +8,11 @@ import type {
   LogEntry,
   QueueStatus,
   SecurityLogEntry,
+  WaitingDonation,
 } from '../types.js';
 import { DuplicateDonationError, errorMessage, QueueFullError } from '../utils/errors.js';
 import { playerPatterns } from './playerMatch.js';
+import { TEST_PROVIDER } from './robloxPublisher.js';
 
 /** `donations` row. BIGINT columns arrive as strings from pg, so always pass them through Number(). */
 interface DonationRow {
@@ -49,6 +51,19 @@ export interface DbDonationQueueOptions {
 function isUniqueConstraintError(err: unknown): boolean {
   const dbErr = err as { code?: unknown; errno?: unknown } | null | undefined;
   return dbErr?.code === '23505' || dbErr?.code === 'ER_DUP_ENTRY' || dbErr?.errno === 1062;
+}
+
+function securityLogRow(provider: string, status: string, detail: string) {
+  const now = Date.now();
+  return {
+    id: `sec:${now}:${crypto.randomBytes(4).toString('hex')}`,
+    kind: 'security',
+    provider: String(provider || 'unknown').slice(0, 32),
+    status: String(status).slice(0, 32),
+    detail: String(detail).slice(0, 200),
+    created_at: new Date(now).toISOString(),
+    created_at_ms: now,
+  };
 }
 
 /**
@@ -116,16 +131,7 @@ export class DbDonationQueue {
     detail: string
   ): Promise<void> {
     try {
-      const now = Date.now();
-      await this.#db('security_logs').insert({
-        id: `sec:${now}:${crypto.randomBytes(4).toString('hex')}`,
-        kind: 'security',
-        provider: String(provider || 'unknown').slice(0, 32),
-        status: String(status).slice(0, 32),
-        detail: String(detail).slice(0, 200),
-        created_at: new Date(now).toISOString(),
-        created_at_ms: now,
-      });
+      await this.#db('security_logs').insert(securityLogRow(provider, status, detail));
     } catch (err) {
       console.error('[DB Security Log Error]', errorMessage(err));
     }
@@ -199,7 +205,7 @@ export class DbDonationQueue {
         await this.#insertAuthenticatedSecurityLog(
           donation.provider,
           'rejected_queue_full',
-          'Queue capacity reached'
+          'Antrean penuh, donasi tidak tersimpan'
         );
         throw err;
       }
@@ -325,8 +331,63 @@ export class DbDonationQueue {
     await this.#insertAuthenticatedSecurityLog(
       provider,
       'duplicate_blocked',
-      'Replay or duplicate transaction blocked'
+      'Donasi yang sama dikirim dua kali, hanya dihitung sekali'
     );
+  }
+
+  /** Donations the game has not shown yet, newest first. Test alerts are left out. */
+  async getWaiting(limit = 200): Promise<WaitingDonation[]> {
+    const rows = await this.#db<DonationRow>('donations')
+      .select(
+        'id',
+        'provider',
+        'donor_name',
+        'amount',
+        'currency',
+        'message',
+        'received_at'
+      )
+      .whereIn('status', ['queued', 'in_flight'])
+      .whereNot({ provider: TEST_PROVIDER })
+      .orderBy('received_at', 'desc')
+      .limit(limit);
+    return rows.map((row) => ({
+      id: row.id,
+      provider: row.provider,
+      donorName: row.donor_name,
+      amount: Number(row.amount),
+      currency: row.currency,
+      message: row.message,
+      receivedAt: row.received_at,
+    }));
+  }
+
+  /**
+   * Gives a waiting donation to another Roblox player. The event log keeps the old name. Returns
+   * false when the donation was already shown or removed.
+   */
+  async correctDonorName(id: string, donorName: string): Promise<boolean> {
+    return this.#db.transaction(async (trx) => {
+      const row = await trx<DonationRow>('donations')
+        .select('provider', 'donor_name')
+        .where({ id })
+        .whereIn('status', ['queued', 'in_flight'])
+        .forUpdate()
+        .first();
+      if (!row) {
+        return false;
+      }
+      if (row.donor_name !== donorName) {
+        await trx('donations')
+          .where({ id })
+          .update({ donor_name: donorName, updated_at: new Date().toISOString() });
+        // In the same transaction, because this is the only place the old name remains.
+        await trx('security_logs').insert(
+          securityLogRow(row.provider, 'name_corrected', `${row.donor_name} → ${donorName}`)
+        );
+      }
+      return true;
+    });
   }
 
   /** Records an authenticated test notification so the dashboard can confirm the connection. */
@@ -334,7 +395,7 @@ export class DbDonationQueue {
     await this.#insertAuthenticatedSecurityLog(
       provider,
       'test_received',
-      'Test notification received'
+      'Tes dari platform diterima'
     );
   }
 
@@ -342,7 +403,7 @@ export class DbDonationQueue {
    * Records pre-auth / unauthenticated webhook rejections strictly in memory
    * so spoofed floods can NEVER amplify writes or exhaust DB storage.
    */
-  recordRejected(provider: string, detail = 'Rejected invalid webhook'): void {
+  recordRejected(provider: string, detail = 'Webhook tidak sah'): void {
     this.#preAuthRejectedCount += 1;
     this.#pushPreAuthAlert(provider, 'rejected', detail);
   }
@@ -400,7 +461,9 @@ export class DbDonationQueue {
     };
   }
 
-  async getLogs(limit = 50): Promise<LogEntry[]> {
+  /** Newest events first, only those of `provider` if given. */
+  async getLogs(limit = 50, provider?: string): Promise<LogEntry[]> {
+    const source = provider ? { provider } : {};
     const [donations, securityEvents] = await Promise.all([
       this.#db<DonationRow>('donations')
         .select(
@@ -414,10 +477,12 @@ export class DbDonationQueue {
           'received_at',
           'updated_at'
         )
+        .where(source)
         .orderBy('updated_at', 'desc')
         .limit(limit),
       this.#db<SecurityLogRow>('security_logs')
         .select('id', 'kind', 'provider', 'status', 'detail', 'created_at')
+        .where(source)
         .orderBy('created_at_ms', 'desc')
         .limit(limit),
     ]);
@@ -444,7 +509,9 @@ export class DbDonationQueue {
         timestamp: row.created_at,
         updatedAt: row.created_at,
       })),
-      ...this.#preAuthAlerts.slice(0, limit),
+      ...this.#preAuthAlerts
+        .filter((alert) => !provider || alert.provider === provider)
+        .slice(0, limit),
     ];
 
     merged.sort(

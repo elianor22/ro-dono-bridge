@@ -4,19 +4,21 @@ interface LimiterOptions {
   windowMs: number;
   max: number;
   message: string;
-  skipSuccessfulRequests?: boolean;
+  /** Counts only requests that end with 401 or 403. */
+  onlyAuthFailures?: boolean;
 }
 
 function createLimiter({
   windowMs,
   max,
   message,
-  skipSuccessfulRequests = false,
+  onlyAuthFailures = false,
 }: LimiterOptions) {
   return rateLimit({
     windowMs,
     max,
-    skipSuccessfulRequests,
+    skipSuccessfulRequests: onlyAuthFailures,
+    requestWasSuccessful: (_req, res) => res.statusCode !== 401 && res.statusCode !== 403,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     handler: (_req, res) => {
@@ -44,19 +46,19 @@ export function createRateLimiters() {
       message: 'Too many Roblox polling requests',
     }),
 
-    // Authenticated admin dashboard traffic (accommodates 10s overview polling + manual refresh)
+    // Authenticated admin dashboard traffic (live refreshes at most every 2s + manual refresh)
     admin: createLimiter({
       windowMs: 60 * 1000,
       max: 60,
-      message: 'Too many admin requests',
+      message: 'Terlalu banyak permintaan. Tunggu sebentar',
     }),
 
-    // Strict brute-force lockout on failed admin auth attempts (counts only non-2xx responses)
+    // Strict brute-force lockout on failed admin auth attempts (a mistyped form does not count)
     adminAuthFailure: createLimiter({
       windowMs: 15 * 60 * 1000,
       max: 10,
-      skipSuccessfulRequests: true,
-      message: 'Too many failed admin authentication attempts',
+      onlyAuthFailures: true,
+      message: 'Terlalu banyak login gagal. Coba lagi dalam 15 menit',
     }),
 
     // Lightweight guard for public healthcheck and SPA static fallback

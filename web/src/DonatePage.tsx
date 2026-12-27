@@ -96,7 +96,6 @@ export default function DonatePage() {
 
   useEffect(() => {
     document.title = 'Donasi';
-    document.documentElement.lang = 'id';
     fetch('/api/donate-links')
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Request failed'))))
       .then((body: { links: DonateLink[] }) => setLinks(body.links))

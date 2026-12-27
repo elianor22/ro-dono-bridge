@@ -3,6 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import type { NormalizedDonation } from '../providers/base.js';
 import type { AnyDonationQueue } from '../types.js';
 import { errorMessage } from '../utils/errors.js';
+import { sanitizeMessage } from './sanitizer.js';
 
 const ROBLOX_API_URL = 'https://apis.roblox.com';
 
@@ -36,7 +37,7 @@ export class PublishError extends Error {
 function publishErrorFor(status: number): PublishError {
   if (status === 401 || status === 403 || status === 404) {
     return new PublishError(
-      `HTTP ${status}: check ROBLOX_UNIVERSE_ID and the ROBLOX_OPEN_CLOUD_KEY permissions`,
+      `HTTP ${status}: cek Universe ID dan izin Open Cloud key`,
       false
     );
   }
@@ -57,21 +58,45 @@ export function buildRobloxMessage(donation: NormalizedDonation): string {
   }
 }
 
-/** A donation of 0 that the game shows in the server of `username` like a real one. */
-export function buildTestDonation(username: string): NormalizedDonation {
+/** Provider names of donations created in the dashboard instead of by a webhook. */
+export const TEST_PROVIDER = 'test';
+export const MANUAL_PROVIDER = 'manual';
+
+function buildDashboardDonation(
+  provider: string,
+  { username, amount, message }: { username: string; amount: number; message: string }
+): NormalizedDonation {
   const transactionId = crypto.randomUUID();
   const now = new Date().toISOString();
   return {
-    id: `test:${transactionId}`,
-    provider: 'test',
+    id: `${provider}:${transactionId}`,
+    provider,
     transactionId,
     donorName: username,
-    amount: 0,
+    amount,
     currency: 'IDR',
-    message: 'Test alert from the dashboard',
+    message: sanitizeMessage(message),
     createdAt: now,
     receivedAt: now,
   };
+}
+
+/** A donation of 0 that the game shows in the server of `username` like a real one. */
+export function buildTestDonation(username: string): NormalizedDonation {
+  return buildDashboardDonation(TEST_PROVIDER, {
+    username,
+    amount: 0,
+    message: 'Tes alert dari dashboard',
+  });
+}
+
+/** A donation an admin typed in, for example one paid by bank transfer. */
+export function buildManualDonation(donation: {
+  username: string;
+  amount: number;
+  message: string;
+}): NormalizedDonation {
+  return buildDashboardDonation(MANUAL_PROVIDER, donation);
 }
 
 /**

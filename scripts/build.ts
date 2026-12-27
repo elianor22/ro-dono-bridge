@@ -43,6 +43,15 @@ function buildFrontend(): void {
     process.exit(1);
   }
 
+  if (process.env.VERCEL) {
+    // Vercel serves files only from public/. index.html stays out, so that Express sends it with
+    // its security headers.
+    const publicDir = path.resolve(rootDir, 'public');
+    fs.cpSync(path.resolve(webDir, 'dist', 'assets'), path.resolve(publicDir, 'assets'), {
+      recursive: true,
+    });
+  }
+
   console.log('[build:web] Frontend built to web/dist.');
 }
 

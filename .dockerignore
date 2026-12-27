@@ -1,0 +1,12 @@
+.git
+.env
+.env.*
+!.env.example
+*.log
+node_modules
+web/node_modules
+dist
+web/dist
+public
+.vercel
+supabase/.temp

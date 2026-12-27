@@ -8,7 +8,8 @@
 -- The push can be missed, so each server also polls for donations of its own players. Those stay in
 -- the bridge until a server confirms them, so a donor who joins later still gets their alert.
 --
--- Setup: allow HTTP requests, set PUBLIC_URL, and add the bridge's ROBLOX_API_KEY as the secret below.
+-- Setup: allow HTTP requests, set PUBLIC_URL, and add the key from the dashboard (Pengaturan > Buat key)
+-- as the secret below.
 
 local HttpService = game:GetService("HttpService")
 local MessagingService = game:GetService("MessagingService")

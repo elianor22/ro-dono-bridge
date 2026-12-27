@@ -1,7 +1,15 @@
 import type { NormalizedDonation } from '../providers/base.js';
-import type { AckResult, DonationStatus, EnqueueOptions, LogEntry, QueueStatus } from '../types.js';
+import type {
+  AckResult,
+  DonationStatus,
+  EnqueueOptions,
+  LogEntry,
+  QueueStatus,
+  WaitingDonation,
+} from '../types.js';
 import { DuplicateDonationError, QueueFullError } from '../utils/errors.js';
 import { playerPatterns } from './playerMatch.js';
+import { TEST_PROVIDER } from './robloxPublisher.js';
 
 export interface DonationQueueOptions {
   maxQueueSize?: number;
@@ -72,7 +80,7 @@ export class DonationQueue {
         provider: donation.provider,
         status: 'rejected_queue_full',
         timestamp: new Date().toISOString(),
-        detail: 'Queue capacity reached',
+        detail: 'Antrean penuh, donasi tidak tersimpan',
       });
       throw new QueueFullError();
     }
@@ -157,6 +165,52 @@ export class DonationQueue {
     return { acknowledged, notFound };
   }
 
+  /** Donations the game has not shown yet, newest first. Test alerts are left out. */
+  getWaiting(limit = 200): WaitingDonation[] {
+    return Array.from(this.#items.values(), ({ donation }) => donation)
+      .filter((donation) => donation.provider !== TEST_PROVIDER)
+      .reverse()
+      .slice(0, limit)
+      .map(({ id, provider, donorName, amount, currency, message, receivedAt }) => ({
+        id,
+        provider,
+        donorName,
+        amount,
+        currency,
+        message,
+        receivedAt,
+      }));
+  }
+
+  /**
+   * Gives a waiting donation to another Roblox player. The event log keeps the old name. Returns
+   * false when the donation was already shown or removed.
+   */
+  correctDonorName(id: string, donorName: string): boolean {
+    const entry = this.#items.get(id);
+    if (!entry) {
+      return false;
+    }
+    const previous = entry.donation.donorName;
+    if (previous === donorName) {
+      return true;
+    }
+    entry.donation = { ...entry.donation, donorName };
+    const log = this.#logs.find((item) => item.id === id && item.kind === 'donation');
+    if (log?.kind === 'donation') {
+      log.donorName = donorName;
+    }
+    this.#pushLog({
+      kind: 'security',
+      id: `name:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+      provider: entry.donation.provider,
+      status: 'name_corrected',
+      timestamp: new Date().toISOString(),
+      detail: `${previous} → ${donorName}`,
+    });
+    return true;
+  }
+
   recordDuplicate(provider: string): void {
     this.#metrics.totalDuplicates += 1;
     this.#pushLog({
@@ -165,7 +219,7 @@ export class DonationQueue {
       provider,
       status: 'duplicate_blocked',
       timestamp: new Date().toISOString(),
-      detail: 'Replay or duplicate transaction blocked',
+      detail: 'Donasi yang sama dikirim dua kali, hanya dihitung sekali',
     });
   }
 
@@ -177,11 +231,11 @@ export class DonationQueue {
       provider,
       status: 'test_received',
       timestamp: new Date().toISOString(),
-      detail: 'Test notification received',
+      detail: 'Tes dari platform diterima',
     });
   }
 
-  recordRejected(provider: string, detail = 'Rejected invalid webhook'): void {
+  recordRejected(provider: string, detail = 'Webhook tidak sah'): void {
     this.#metrics.totalRejected += 1;
     this.#pushLog({
       kind: 'security',
@@ -219,7 +273,8 @@ export class DonationQueue {
     };
   }
 
-  getLogs(limit = 50): LogEntry[] {
-    return this.#logs.slice(0, limit);
+  /** Newest events first, only those of `provider` if given. */
+  getLogs(limit = 50, provider?: string): LogEntry[] {
+    return this.#logs.filter((log) => !provider || log.provider === provider).slice(0, limit);
   }
 }

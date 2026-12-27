@@ -1,3 +1,4 @@
+import { waitUntil } from '@vercel/functions';
 import { Router, type RequestHandler } from 'express';
 import { z } from 'zod';
 import { createWebhookJsonParser } from '../middlewares/security.js';
@@ -24,8 +25,10 @@ export interface WebhookRouterDeps {
   providers: ProviderRegistry;
   idempotency: AnyIdempotencyStore;
   queue: AnyDonationQueue;
-  /** Pushes new donations to live game servers; null when only polling is configured. */
-  publish: PublishDonation | null;
+  /** Returns how to push donations to live game servers; null when only polling is configured. */
+  getPublisher: () => Promise<PublishDonation | null>;
+  /** Removes expired data; limits how often it really runs by itself. */
+  cleanup: () => Promise<void>;
   rateLimiter: RequestHandler;
 }
 
@@ -33,12 +36,12 @@ export function createWebhookRouter({
   providers,
   idempotency,
   queue,
-  publish,
+  getPublisher,
+  cleanup,
   rateLimiter,
 }: WebhookRouterDeps): Router {
   const router = Router();
   const webhookJsonParser = createWebhookJsonParser();
-  const holdMs = publish ? PUSH_HOLD_MS : 0;
   // Only the in-memory queue needs an external claim; createApp always pairs it with IdempotencyStore.
   const claimStore = queue.handlesIdempotencyAtomically ? null : (idempotency as IdempotencyStore);
 
@@ -67,9 +70,11 @@ export function createWebhookRouter({
         try {
           provider.verifySignature(req);
         } catch (err) {
-          await queue.recordRejected(provider.name, 'Invalid webhook signature');
+          await queue.recordRejected(provider.name, 'Key atau token tidak cocok dengan yang di platform');
           return next(err);
         }
+
+        waitUntil(cleanup());
 
         if (provider.isTest(req.body)) {
           await queue.recordTest(provider.name);
@@ -80,9 +85,12 @@ export function createWebhookRouter({
         try {
           donation = provider.parseAndValidate(req.body);
         } catch (err) {
-          await queue.recordRejected(provider.name, 'Invalid webhook payload');
+          await queue.recordRejected(provider.name, 'Isi data dari platform tidak dikenali');
           return next(err);
         }
+
+        const publish = await getPublisher();
+        const holdMs = publish ? PUSH_HOLD_MS : 0;
 
         if (!claimStore) {
           // Database mode: idempotency claim + queue insert happen in one atomic transaction.
@@ -128,7 +136,10 @@ export function createWebhookRouter({
         }
 
         // Not awaited: the donation is stored, so the provider should not wait on Roblox.
-        void publish?.(donation);
+        // On Vercel, waitUntil keeps the function running until it is sent; elsewhere it does nothing.
+        if (publish) {
+          waitUntil(publish(donation));
+        }
 
         return res.status(202).json({
           ok: true,

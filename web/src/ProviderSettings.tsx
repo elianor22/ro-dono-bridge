@@ -1,5 +1,7 @@
-import { type FormEvent, useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { adminRequest } from './adminApi';
+import { isPublic } from './publicAddress';
+import SettingField from './SettingField';
 
 interface ProviderSummary {
   name: string;
@@ -14,10 +16,34 @@ interface ProviderChange {
   username?: string;
 }
 
-const LABELS: Record<string, { title: string; secret: string }> = {
-  saweria: { title: 'Saweria', secret: 'Stream key' },
-  trakteer: { title: 'Trakteer', secret: 'Webhook token' },
-  sociabuzz: { title: 'SociaBuzz', secret: 'Webhook token' },
+const LABELS: Record<string, { title: string; secret: string; steps: string[] }> = {
+  saweria: {
+    title: 'Saweria',
+    secret: 'Stream key',
+    steps: [
+      'Login di saweria.co, buka saweria.co/admin/integrations, pilih Webhook, lalu tempel alamat webhook dan nyalakan.',
+      'Buka saweria.co/overlays, pilih Alert. Stream key adalah teks setelah "streamKey=" di URL overlay-nya.',
+      'Simpan username dan stream key di sini, lalu nyalakan Saweria dengan tombol di kanan atas.',
+    ],
+  },
+  trakteer: {
+    title: 'Trakteer',
+    secret: 'Webhook token',
+    steps: [
+      'Login di trakteer.id, buka menu Integrasi, pilih Webhook, lalu tempel alamat webhook dan nyalakan.',
+      'Salin webhook token yang tampil di halaman itu.',
+      'Simpan username dan token di sini, nyalakan Trakteer dengan tombol di kanan atas, lalu tekan Send Webhook Test di Trakteer.',
+    ],
+  },
+  sociabuzz: {
+    title: 'SociaBuzz',
+    secret: 'Webhook token',
+    steps: [
+      'Login di sociabuzz.com, buka Edit & Settings pada fitur TRIBE, pilih Integrations, lalu Webhook.',
+      'Nyalakan webhook, lalu tempel alamat webhook. Salin webhook token dari halaman itu.',
+      'Simpan username dan token di sini, nyalakan SociaBuzz dengan tombol di kanan atas, lalu tekan Test Notification di SociaBuzz.',
+    ],
+  },
 };
 
 async function requestProviders(path = '', change?: ProviderChange): Promise<ProviderSummary[]> {
@@ -26,73 +52,6 @@ async function requestProviders(path = '', change?: ProviderChange): Promise<Pro
     change
   );
   return providers;
-}
-
-function SettingField({
-  id,
-  platform,
-  label,
-  isSet,
-  type,
-  placeholder,
-  value,
-  onChange,
-  onSave,
-  canSave,
-  action,
-}: {
-  id: string;
-  platform: string;
-  label: string;
-  isSet: boolean;
-  type: 'text' | 'password';
-  placeholder: string;
-  value: string;
-  onChange: (value: string) => void;
-  onSave: () => void;
-  canSave: boolean;
-  action: string;
-}) {
-  const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    onSave();
-  };
-
-  return (
-    <form onSubmit={handleSubmit} className="min-w-0 space-y-1.5">
-      <div className="flex items-center gap-2 text-xs">
-        <label htmlFor={id} className="text-[#6E6D68]">
-          <span className="sr-only">{platform} </span>
-          {label}
-        </label>
-        <span className={isSet ? 'font-medium text-emerald-800' : 'text-[#6E6D68]'}>
-          {isSet ? 'Saved' : 'Not set'}
-        </span>
-      </div>
-      <div className="flex gap-2">
-        <input
-          id={id}
-          type={type}
-          autoComplete={type === 'password' ? 'new-password' : 'off'}
-          autoCapitalize="none"
-          spellCheck={false}
-          placeholder={placeholder}
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          className={`min-h-9 w-full min-w-0 rounded-md border border-[#D4D2CC] bg-[#FAF9F6] px-3 text-xs text-[#141413] focus:border-[#141413] focus:bg-white focus:outline-none ${
-            isSet ? 'placeholder-[#141413]' : 'placeholder-[#6E6D68]'
-          }`}
-        />
-        <button
-          type="submit"
-          disabled={!canSave}
-          className="min-h-9 cursor-pointer rounded-md border border-[#D4D2CC] bg-white px-3 text-xs font-medium text-[#141413] transition-colors hover:bg-[#EFECE6] disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {action}
-        </button>
-      </div>
-    </form>
-  );
 }
 
 function ProviderRow({
@@ -106,7 +65,8 @@ function ProviderRow({
   const [username, setUsername] = useState(provider.username ?? '');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ error: boolean; text: string } | null>(null);
-  const label = LABELS[provider.name] ?? { title: provider.name, secret: 'Webhook secret' };
+  const label = LABELS[provider.name] ?? { title: provider.name, secret: 'Webhook token', steps: [] };
+  const webhookUrl = `${window.location.origin}/api/webhook/${provider.name}`;
 
   const save = async (change: ProviderChange, done: string) => {
     setBusy(true);
@@ -116,9 +76,18 @@ function ProviderRow({
       if (change.secret !== undefined) setSecret('');
       setNotice({ error: false, text: done });
     } catch (err) {
-      setNotice({ error: true, text: err instanceof Error ? err.message : 'Request failed' });
+      setNotice({ error: true, text: err instanceof Error ? err.message : 'Permintaan gagal. Coba lagi.' });
     } finally {
       setBusy(false);
+    }
+  };
+
+  const copyUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(webhookUrl);
+      setNotice({ error: false, text: 'Alamat webhook tersalin.' });
+    } catch {
+      setNotice({ error: true, text: 'Gagal menyalin. Pilih alamatnya, lalu salin sendiri.' });
     }
   };
 
@@ -127,8 +96,12 @@ function ProviderRow({
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0">
           <p className="text-sm font-semibold text-[#141413]">{label.title}</p>
-          <p className="break-all font-mono text-[11px] text-[#6E6D68]">
-            {`${window.location.origin}/api/webhook/${provider.name}`}
+          <p className="text-xs text-[#6E6D68]">
+            {provider.enabled
+              ? 'Menyala'
+              : provider.hasSecret
+                ? 'Mati. Donasi belum diterima sampai dinyalakan.'
+                : `Mati. Simpan ${label.secret.toLowerCase()} dulu untuk menyalakan.`}
           </p>
         </div>
         <button
@@ -140,7 +113,7 @@ function ProviderRow({
           onClick={() =>
             void save(
               { enabled: !provider.enabled },
-              provider.enabled ? 'Turned off.' : 'Turned on.'
+              provider.enabled ? 'Dimatikan.' : 'Dinyalakan.'
             )
           }
           className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors after:absolute after:-inset-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#141413] disabled:cursor-not-allowed disabled:opacity-50 ${
@@ -156,6 +129,28 @@ function ProviderRow({
         </button>
       </div>
 
+      {isPublic ? (
+        <div className="flex items-center gap-2">
+          <p className="min-w-0 break-all font-mono text-[11px] text-[#141413]">{webhookUrl}</p>
+          <button
+            type="button"
+            onClick={() => void copyUrl()}
+            className="min-h-9 shrink-0 cursor-pointer rounded-md border border-[#D4D2CC] bg-white px-3 text-xs font-medium text-[#141413] transition-colors hover:bg-[#EFECE6]"
+          >
+            Salin<span className="sr-only"> alamat webhook {label.title}</span>
+          </button>
+        </div>
+      ) : null}
+
+      <details open={!provider.hasSecret} className="text-xs text-[#6E6D68]">
+        <summary className="cursor-pointer">Cara menghubungkan</summary>
+        <ol className="mt-1.5 list-decimal space-y-1 pl-4">
+          {label.steps.map((step) => (
+            <li key={step}>{step}</li>
+          ))}
+        </ol>
+      </details>
+
       <div className="grid gap-3 sm:grid-cols-2">
         <SettingField
           id={`username-${provider.name}`}
@@ -163,12 +158,12 @@ function ProviderRow({
           label="Username"
           isSet={Boolean(provider.username)}
           type="text"
-          placeholder="Your public username"
+          placeholder="Untuk halaman donasi"
           value={username}
           onChange={setUsername}
-          onSave={() => void save({ username: username.trim() }, 'Username saved.')}
+          onSave={() => void save({ username: username.trim() }, 'Username tersimpan.')}
           canSave={!busy && username.trim() !== (provider.username ?? '')}
-          action="Save"
+          action="Simpan"
         />
         <SettingField
           id={`secret-${provider.name}`}
@@ -177,13 +172,13 @@ function ProviderRow({
           isSet={provider.hasSecret}
           type="password"
           placeholder={
-            provider.hasSecret ? '••••••••••••••••••••' : `Paste your ${label.secret.toLowerCase()}`
+            provider.hasSecret ? '••••••••••••••••••••' : `Tempel ${label.secret.toLowerCase()}`
           }
           value={secret}
           onChange={setSecret}
-          onSave={() => void save({ secret: secret.trim() }, 'Secret saved.')}
+          onSave={() => void save({ secret: secret.trim() }, `${label.secret} tersimpan.`)}
           canSave={!busy && Boolean(secret.trim())}
-          action={provider.hasSecret ? 'Replace' : 'Save'}
+          action={provider.hasSecret ? 'Ganti' : 'Simpan'}
         />
       </div>
 
@@ -205,7 +200,7 @@ export default function ProviderSettings() {
 
   const load = useCallback(() => {
     setError('');
-    requestProviders().then(setProviders, () => setError('Could not load webhook sources.'));
+    requestProviders().then(setProviders, () => setError('Platform donasi gagal dimuat.'));
   }, []);
 
   useEffect(load, [load]);
@@ -214,7 +209,7 @@ export default function ProviderSettings() {
     <section className="overflow-hidden rounded-lg border border-[#E4E2DC] bg-white">
       <div className="flex items-center justify-between gap-3 border-b border-[#E4E2DC] px-3.5 py-3 sm:px-4">
         <h2 className="text-[11px] font-medium uppercase tracking-wider text-[#6E6D68]">
-          Webhook sources
+          Platform donasi
         </h2>
         <a
           href="/donate"
@@ -222,14 +217,22 @@ export default function ProviderSettings() {
           rel="noreferrer"
           className="text-xs font-medium text-[#141413] underline underline-offset-2"
         >
-          Open donation page
+          Buka halaman donasi
         </a>
       </div>
+      {isPublic ? null : (
+        <p className="border-b border-[#E4E2DC] bg-amber-50 px-3.5 py-3 text-xs text-amber-900 sm:px-4">
+          Platform donasi belum bisa mengirim ke sini, karena butuh alamat publik HTTPS. Untuk
+          mencoba dari komputermu, jalankan <code className="font-mono">npm run dev:tunnel</code>{' '}
+          dan salin alamat webhook dari terminal. Untuk dipakai sungguhan, deploy dulu, lalu buka
+          halaman ini di alamat online-nya. Alamat webhook akan tampil di sini.
+        </p>
+      )}
       {error ? (
         <p role="alert" className="px-4 py-3 text-xs text-red-700">
           {error}{' '}
           <button type="button" onClick={load} className="cursor-pointer underline">
-            Retry
+            Coba lagi
           </button>
         </p>
       ) : (

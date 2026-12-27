@@ -4,13 +4,18 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
 } from 'react';
+import ManualInput from './ManualInput';
 import ProviderSettings from './ProviderSettings';
 import RobloxScripts from './RobloxScripts';
 import RobloxTest from './RobloxTest';
+import Settings from './Settings';
+import SetupChecklist from './SetupChecklist';
 import { supabase } from './supabase';
+import { useLiveChanges } from './useLiveChanges';
 
 type LogKind = 'donation' | 'security';
 type LogFilter = 'all' | LogKind;
@@ -18,7 +23,21 @@ type LogFilter = 'all' | LogKind;
 // The page lives in the URL hash, so reload and the back button keep working without a router.
 const PAGES = [
   { hash: '', label: 'Dashboard' },
-  { hash: '#integration', label: 'Integration' },
+  { hash: '#manual', label: 'Input manual' },
+  { hash: '#integration', label: 'Integrasi' },
+];
+
+// Opened from the top bar instead of the page tabs.
+const SETTINGS_HASH = '#settings';
+
+// Values of `provider` on an event. An empty value shows all of them.
+const SOURCES = [
+  { value: '', label: 'Semua sumber' },
+  { value: 'saweria', label: 'Saweria' },
+  { value: 'trakteer', label: 'Trakteer' },
+  { value: 'sociabuzz', label: 'SociaBuzz' },
+  { value: 'manual', label: 'Input manual' },
+  { value: 'test', label: 'Tes alert' },
 ];
 
 interface LogEntry {
@@ -37,7 +56,7 @@ interface LogEntry {
 
 /** Mirrors `status` in the GET /api/admin/overview response. */
 interface OverviewStatus {
-  storage?: { mode: 'database' | 'memory'; dialect: 'pg' | 'mysql2' | null };
+  storage?: { mode: 'database' | 'memory'; dialect: 'pg' | 'mysql2' | null; retentionDays: number | null };
   providers?: string[];
   idempotency?: { size: number; maxSize: number; ttlMs: number };
   uptimeSeconds?: number;
@@ -65,7 +84,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object';
 }
 
-const POLL_INTERVAL_MS = 10_000;
+// Only a fallback: Supabase Realtime reports changes right away. Rejected webhooks are the exception,
+// because the server keeps those in memory.
+const POLL_INTERVAL_MS = 60_000;
+const CLOCK_INTERVAL_MS = 10_000;
 // The most events the API returns at once.
 const MAX_EVENTS = 200;
 const PAGE_SIZES = [10, 25, 50, 100];
@@ -86,7 +108,7 @@ function parseOverviewPayload(raw: unknown): Overview | null {
       kind: item.kind === 'donation' ? 'donation' : 'security',
       id: String(item.id).slice(0, 160),
       provider: typeof item.provider === 'string' ? item.provider.slice(0, 32) : 'unknown',
-      donorName: typeof item.donorName === 'string' ? item.donorName.slice(0, 50) : 'Anonymous',
+      donorName: typeof item.donorName === 'string' ? item.donorName.slice(0, 50) : 'Anonim',
       amount: Number.isFinite(Number(item.amount)) ? Number(item.amount) : 0,
       currency: typeof item.currency === 'string' ? item.currency.slice(0, 10) : 'IDR',
       message: typeof item.message === 'string' ? item.message.slice(0, 200) : '',
@@ -104,11 +126,10 @@ function formatUptime(totalSeconds: number | undefined): string {
   const days = Math.floor(seconds / 86400);
   const hours = Math.floor((seconds % 86400) / 3600);
   const mins = Math.floor((seconds % 3600) / 60);
-  const secs = seconds % 60;
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h ${mins}m`;
-  if (mins > 0) return `${mins}m ${secs}s`;
-  return `${secs}s`;
+  if (days > 0) return `${days} hari ${hours} jam`;
+  if (hours > 0) return `${hours} jam ${mins} mnt`;
+  if (mins > 0) return `${mins} mnt`;
+  return `${seconds} dtk`;
 }
 
 function formatAmount(amount: number, currency: string): string {
@@ -128,11 +149,11 @@ function formatRelativeTime(iso: string): string {
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return '-';
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 60) return `${diffSec}s ago`;
+  if (diffSec < 60) return `${diffSec} dtk lalu`;
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}m ago`;
+  if (diffMin < 60) return `${diffMin} mnt lalu`;
   const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr}h ago`;
+  if (diffHr < 24) return `${diffHr} jam lalu`;
   return new Date(ts).toLocaleDateString('id-ID', { day: '2-digit', month: 'short' });
 }
 
@@ -140,22 +161,23 @@ function formatClockTime(iso: string): string {
   if (!iso) return '-';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '-';
-  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  return date.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
 const STATUS_META: Record<string, { label: string; dot: string; text: string }> = {
-  queued: { label: 'Queued', dot: 'bg-amber-600', text: 'text-amber-800' },
-  in_flight: { label: 'In-flight', dot: 'bg-blue-600', text: 'text-blue-800' },
-  acknowledged: { label: 'Delivered', dot: 'bg-emerald-600', text: 'text-emerald-800' },
-  duplicate_blocked: { label: 'Duplicate', dot: 'bg-neutral-500', text: 'text-neutral-700' },
-  test_received: { label: 'Test OK', dot: 'bg-emerald-600', text: 'text-emerald-800' },
-  rejected: { label: 'Rejected', dot: 'bg-red-600', text: 'text-red-700' },
-  rejected_queue_full: { label: 'Queue full', dot: 'bg-red-600', text: 'text-red-700' },
+  queued: { label: 'Menunggu', dot: 'bg-amber-600', text: 'text-amber-800' },
+  in_flight: { label: 'Dikirim', dot: 'bg-blue-600', text: 'text-blue-800' },
+  acknowledged: { label: 'Tampil', dot: 'bg-emerald-600', text: 'text-emerald-800' },
+  duplicate_blocked: { label: 'Ganda', dot: 'bg-neutral-500', text: 'text-neutral-700' },
+  name_corrected: { label: 'Nama diganti', dot: 'bg-emerald-600', text: 'text-emerald-800' },
+  test_received: { label: 'Tes berhasil', dot: 'bg-emerald-600', text: 'text-emerald-800' },
+  rejected: { label: 'Ditolak', dot: 'bg-red-600', text: 'text-red-700' },
+  rejected_queue_full: { label: 'Antrean penuh', dot: 'bg-red-600', text: 'text-red-700' },
 };
 
 function StatusIndicator({ status }: { status: string }) {
   const meta = STATUS_META[status] || {
-    label: status || 'Unknown',
+    label: status || 'Tidak diketahui',
     dot: 'bg-neutral-400',
     text: 'text-neutral-700',
   };
@@ -215,6 +237,7 @@ export default function App() {
   const [status, setStatus] = useState<OverviewStatus | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [filter, setFilter] = useState<LogFilter>('all');
+  const [source, setSource] = useState('');
   const [query, setQuery] = useState('');
   const [pageSize, setPageSize] = useState(10);
   const [pageIndex, setPageIndex] = useState(0);
@@ -267,11 +290,15 @@ export default function App() {
       const { data: auth } = await supabase.auth.getSession();
       if (seq !== requestSeqRef.current) return;
       if (!auth.session) {
-        endSession('Session expired. Sign in again.');
+        endSession('Sesi berakhir. Login lagi.');
         return;
       }
 
-      const res = await fetch(`/api/admin/overview?limit=${MAX_EVENTS}`, {
+      // Filtered by the server, which returns only the newest events: older ones of a quiet platform
+      // would otherwise be missing.
+      const params = new URLSearchParams({ limit: String(MAX_EVENTS) });
+      if (source) params.set('provider', source);
+      const res = await fetch(`/api/admin/overview?${params}`, {
         headers: { Authorization: `Bearer ${auth.session.access_token}` },
         signal: controller.signal,
       });
@@ -279,22 +306,22 @@ export default function App() {
       if (seq !== requestSeqRef.current) return;
 
       if (res.status === 401) {
-        endSession('Session expired. Sign in again.');
+        endSession('Sesi berakhir. Login lagi.');
         return;
       }
 
       if (res.status === 403) {
-        endSession('This account does not have admin access.');
+        endSession('Akun ini bukan admin.');
         return;
       }
 
       if (res.status === 429) {
-        setError('Rate limit reached. Retrying shortly.');
+        setError('Terlalu banyak permintaan. Tunggu sebentar.');
         return;
       }
 
       if (!res.ok) {
-        setError('Unable to reach admin API.');
+        setError('Data gagal dimuat dari server.');
         return;
       }
 
@@ -303,24 +330,24 @@ export default function App() {
 
       const parsed = parseOverviewPayload(data);
       if (!parsed) {
-        setError('Received unexpected response format from server.');
+        setError('Jawaban server tidak dikenali.');
         return;
       }
 
       setStatus(parsed.status);
       setLogs(parsed.logs);
       setLastSyncedAt(
-        new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+        new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
       );
     } catch (err) {
       if ((err instanceof Error && err.name === 'AbortError') || seq !== requestSeqRef.current) return;
-      setError('Network error while contacting server.');
+      setError('Server tidak bisa dihubungi. Cek koneksi internet, dan pastikan aplikasinya menyala.');
     } finally {
       if (seq === requestSeqRef.current) {
         setLoading(false);
       }
     }
-  }, [endSession]);
+  }, [endSession, source]);
 
   useEffect(() => {
     if (!userEmail) return undefined;
@@ -340,6 +367,15 @@ export default function App() {
     }, POLL_INTERVAL_MS);
     return () => clearInterval(timer);
   }, [userEmail, autoRefresh, fetchDashboard]);
+
+  const live = useLiveChanges(Boolean(userEmail) && autoRefresh, fetchDashboard);
+
+  // Keeps "5s ago" correct between refreshes.
+  const [, updateClock] = useReducer((count: number) => count + 1, 0);
+  useEffect(() => {
+    const timer = setInterval(updateClock, CLOCK_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, []);
 
   const counts = useMemo(() => {
     let donations = 0;
@@ -388,7 +424,11 @@ export default function App() {
     setSigningIn(false);
     setPassword('');
     if (signInError) {
-      setError(signInError.message);
+      setError(
+        signInError.code === 'invalid_credentials'
+          ? 'Email atau password salah.'
+          : `Login gagal: ${signInError.message}`
+      );
     }
   };
 
@@ -405,7 +445,7 @@ export default function App() {
               ro-dono-bridge
             </h1>
             <p className="mt-1 text-xs text-[#6E6D68]">
-              Sign in with an admin account to view queue state and event logs.
+              Login untuk melihat dan mengatur donasi di game kamu.
             </p>
           </div>
 
@@ -450,11 +490,11 @@ export default function App() {
               disabled={signingIn}
               className="min-h-11 w-full cursor-pointer rounded-md bg-[#141413] px-4 text-sm font-medium text-[#F6F5F2] transition-colors hover:bg-[#2B2B28] active:bg-black disabled:opacity-50"
             >
-              {signingIn ? 'Signing in...' : 'Sign in'}
+              {signingIn ? 'Memproses...' : 'Login'}
             </button>
 
             <p className="text-[11px] leading-relaxed text-[#6E6D68]">
-              Session is kept in this tab only. It ends when the tab closes or on sign out.
+              Kamu perlu login lagi setelah tab ini ditutup.
             </p>
           </form>
         </div>
@@ -462,7 +502,8 @@ export default function App() {
     );
   }
 
-  const activeHash = PAGES.find((item) => item.hash === hash)?.hash ?? '';
+  const activeHash =
+    hash === SETTINGS_HASH || PAGES.some((item) => item.hash === hash) ? hash : '';
 
   const storageLabel =
     status?.storage?.mode === 'database'
@@ -470,12 +511,14 @@ export default function App() {
         ? 'PostgreSQL'
         : 'MySQL'
       : status
-        ? 'In-Memory'
+        ? 'Memori sementara'
         : '-';
 
   const blockedTotal = status?.counters
     ? status.counters.totalDuplicates + status.counters.totalRejected
     : '-';
+
+  const retentionDays = status?.storage?.retentionDays;
 
   return (
     <div className="min-h-screen pb-12">
@@ -491,11 +534,19 @@ export default function App() {
                 className={`h-2 w-2 shrink-0 rounded-full ${
                   error ? 'bg-red-600' : autoRefresh ? 'bg-emerald-600' : 'bg-[#9B9992]'
                 }`}
-                title={error ? 'Error' : autoRefresh ? 'Auto-sync active' : 'Auto-sync paused'}
+                title={
+                  error
+                    ? 'Ada masalah'
+                    : live
+                      ? 'Diperbarui langsung'
+                      : autoRefresh
+                        ? 'Diperbarui tiap menit'
+                        : 'Pembaruan otomatis dijeda'
+                }
               />
             </div>
             <p className="truncate text-[11px] tabular-nums text-[#6E6D68]">
-              {status ? `Up ${formatUptime(status.uptimeSeconds)}` : 'Connecting'}
+              {status ? `Menyala ${formatUptime(status.uptimeSeconds)}` : 'Menghubungkan'}
               {lastSyncedAt ? ` · ${lastSyncedAt}` : ''}
             </p>
           </div>
@@ -511,7 +562,7 @@ export default function App() {
                   : 'border-[#D4D2CC] bg-white text-[#141413] hover:bg-[#EFECE6]'
               }`}
             >
-              {autoRefresh ? 'Auto 10s' : 'Paused'}
+              {live ? 'Live' : autoRefresh ? 'Auto' : 'Jeda'}
             </button>
             <button
               type="button"
@@ -519,19 +570,44 @@ export default function App() {
               disabled={loading}
               className="min-h-9 cursor-pointer rounded-md border border-[#D4D2CC] bg-white px-2.5 text-xs font-medium text-[#141413] transition-colors hover:bg-[#EFECE6] disabled:opacity-50"
             >
-              {loading ? '...' : 'Sync'}
+              {loading ? '...' : 'Muat'}
             </button>
+            <a
+              href={SETTINGS_HASH}
+              aria-label="Pengaturan"
+              title="Pengaturan"
+              aria-current={activeHash === SETTINGS_HASH ? 'page' : undefined}
+              className={`flex size-9 items-center justify-center rounded-md border transition-colors ${
+                activeHash === SETTINGS_HASH
+                  ? 'border-[#141413] bg-[#141413] text-[#F6F5F2]'
+                  : 'border-[#D4D2CC] bg-white text-[#141413] hover:bg-[#EFECE6]'
+              }`}
+            >
+              <svg
+                viewBox="0 0 24 24"
+                className="size-4"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                aria-hidden="true"
+              >
+                <path d="M4 7h9M19 7h1M4 17h1M11 17h9" />
+                <circle cx="16" cy="7" r="3" />
+                <circle cx="8" cy="17" r="3" />
+              </svg>
+            </a>
             <button
               type="button"
               onClick={() => endSession()}
               className="min-h-9 cursor-pointer rounded-md border border-transparent px-2 text-xs font-medium text-[#6E6D68] transition-colors hover:text-red-700"
             >
-              Exit
+              Keluar
             </button>
           </div>
         </div>
 
-        <nav aria-label="Pages" className="mx-auto flex max-w-5xl gap-5 px-4 sm:px-6">
+        <nav aria-label="Halaman" className="mx-auto flex max-w-5xl gap-5 px-4 sm:px-6">
           {PAGES.map((item) => (
             <a
               key={item.label}
@@ -559,25 +635,24 @@ export default function App() {
           </div>
         ) : null}
 
-        {activeHash === '#integration' ? (
-          <div className="grid gap-5 lg:grid-cols-[1fr_280px] lg:items-start">
-            <div className="min-w-0 space-y-5">
-              <ProviderSettings />
-              <RobloxScripts />
-              <RobloxTest />
-            </div>
+        {activeHash === SETTINGS_HASH ? (
+          <Settings />
+        ) : activeHash === '#manual' ? (
+          <ManualInput refreshKey={lastSyncedAt} />
+        ) : activeHash === '#integration' ? (
+          <div className="max-w-3xl space-y-5">
+            <RobloxScripts />
+            <RobloxTest />
+            <ProviderSettings />
 
-            {/* Compact System Summary Rail */}
-            <aside className="rounded-lg border border-[#E4E2DC] bg-white px-4 py-3">
-              <h2 className="text-[11px] font-medium uppercase tracking-wider text-[#6E6D68]">
-                System
-              </h2>
+            <details className="rounded-lg border border-[#E4E2DC] bg-white px-3.5 py-3 sm:px-4">
+              <summary className="cursor-pointer text-xs text-[#6E6D68]">Info teknis</summary>
               <dl className="mt-2 divide-y divide-[#EFECE6]">
-                <SystemRow label="Signed in" value={userEmail} />
-                <SystemRow label="Storage" value={storageLabel} />
+                <SystemRow label="Login sebagai" value={userEmail} />
+                <SystemRow label="Penyimpanan" value={storageLabel} />
                 <SystemRow
-                  label="Providers"
-                  value={(status?.providers || []).join(', ') || 'None'}
+                  label="Platform aktif"
+                  value={(status?.providers || []).join(', ') || 'Belum ada'}
                   mono
                 />
                 <SystemRow
@@ -604,38 +679,45 @@ export default function App() {
                   mono
                 />
               </dl>
-            </aside>
+            </details>
           </div>
         ) : (
           <>
+            {status ? (
+              <SetupChecklist
+                hasDelivered={Boolean(status.counters?.totalAcknowledged)}
+                hasPlatform={Boolean(status.providers?.length)}
+              />
+            ) : null}
+
             {/* Hairline KPI Grid: 2x2 on phones, 4-col on tablet/desktop */}
-            <section aria-label="Queue metrics" className="overflow-hidden rounded-lg border border-[#E4E2DC] bg-white">
+            <section aria-label="Ringkasan donasi" className="overflow-hidden rounded-lg border border-[#E4E2DC] bg-white">
               <dl className="grid grid-cols-2 divide-x divide-y divide-[#E4E2DC] md:grid-cols-4 md:divide-y-0">
                 <MetricCell
-                  label="Pending"
+                  label="Menunggu"
                   value={status?.queue?.pending ?? '-'}
                   sub={
                     status?.queue
-                      ? `${status.queue.total} / ${status.queue.maxQueueSize} cap`
+                      ? 'pemain belum masuk game'
                       : undefined
                   }
                 />
                 <MetricCell
-                  label="In-flight"
+                  label="Sedang dikirim"
                   value={status?.queue?.inFlight ?? '-'}
-                  sub={status?.queue ? `${Math.round(status.queue.leaseMs / 1000)}s lease` : undefined}
+                  sub={status ? 'ke server game' : undefined}
                 />
                 <MetricCell
-                  label="Delivered"
+                  label="Sudah tampil"
                   value={status?.counters?.totalAcknowledged ?? '-'}
-                  sub={status?.counters ? `${status.counters.totalReceived} received` : undefined}
+                  sub={status?.counters ? `dari ${status.counters.totalReceived} diterima` : undefined}
                 />
                 <MetricCell
-                  label="Blocked"
+                  label="Ditolak"
                   value={blockedTotal}
                   sub={
                     status?.counters
-                      ? `${status.counters.totalDuplicates} dup · ${status.counters.totalRejected} rej`
+                      ? `${status.counters.totalDuplicates} ganda · ${status.counters.totalRejected} tidak sah`
                       : undefined
                   }
                 />
@@ -648,9 +730,9 @@ export default function App() {
               <div className="space-y-2.5 border-b border-[#E4E2DC] p-3 sm:flex sm:items-center sm:justify-between sm:space-y-0 sm:px-4">
                 <div className="grid grid-cols-3 gap-1 rounded-md bg-[#F2F0EB] p-1 sm:inline-grid">
                   {([
-                    { id: 'all', label: 'All', count: counts.all },
-                    { id: 'donation', label: 'Donations', count: counts.donation },
-                    { id: 'security', label: 'Security', count: counts.security },
+                    { id: 'all', label: 'Semua', count: counts.all },
+                    { id: 'donation', label: 'Donasi', count: counts.donation },
+                    { id: 'security', label: 'Sistem', count: counts.security },
                   ] satisfies { id: LogFilter; label: string; count: number }[]).map((tab) => (
                     <button
                       key={tab.id}
@@ -671,32 +753,57 @@ export default function App() {
                   ))}
                 </div>
 
-                <input
-                  type="search"
-                  maxLength={100}
-                  value={query}
-                  onChange={(e) => {
-                    setQuery(e.target.value.slice(0, 100));
-                    setPageIndex(0);
-                  }}
-                  placeholder="Filter donor, message, id..."
-                  aria-label="Filter activity"
-                  className="min-h-9 w-full rounded-md border border-[#D4D2CC] bg-[#FAF9F6] px-3 text-xs text-[#141413] placeholder-[#8C8A83] focus:border-[#141413] focus:bg-white focus:outline-none sm:w-56"
-                />
+                <div className="flex gap-2">
+                  <select
+                    value={source}
+                    onChange={(e) => {
+                      setSource(e.target.value);
+                      // Not the rows of the previous source while the new ones load.
+                      setLogs([]);
+                      setPageIndex(0);
+                    }}
+                    aria-label="Sumber donasi"
+                    className="min-h-9 shrink-0 cursor-pointer rounded-md border border-[#D4D2CC] bg-white px-2 text-xs text-[#141413] focus:border-[#141413] focus:outline-none"
+                  >
+                    {SOURCES.map(({ value, label }) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="search"
+                    maxLength={100}
+                    value={query}
+                    onChange={(e) => {
+                      setQuery(e.target.value.slice(0, 100));
+                      setPageIndex(0);
+                    }}
+                    placeholder="Cari nama atau pesan"
+                    aria-label="Cari donasi"
+                    className="min-h-9 w-full rounded-md border border-[#D4D2CC] bg-[#FAF9F6] px-3 text-xs text-[#141413] placeholder-[#8C8A83] focus:border-[#141413] focus:bg-white focus:outline-none sm:w-48"
+                  />
+                </div>
               </div>
 
               {/* Desktop Column Header (hidden on mobile) */}
               <div className="hidden border-b border-[#E4E2DC] bg-[#FAF9F6] px-4 py-2 text-[11px] font-medium uppercase tracking-wider text-[#6E6D68] md:grid md:grid-cols-[110px_1fr_84px_110px_76px] md:gap-3">
                 <span>Status</span>
-                <span>Event</span>
-                <span>Source</span>
-                <span className="text-right">Amount</span>
-                <span className="text-right">Time</span>
+                <span>Donasi</span>
+                <span>Sumber</span>
+                <span className="text-right">Jumlah</span>
+                <span className="text-right">Waktu</span>
               </div>
 
               {filteredLogs.length === 0 ? (
                 <div className="px-4 py-12 text-center text-xs text-[#6E6D68]">
-                  {logs.length === 0 ? 'No events recorded yet.' : 'No matching events.'}
+                  {logs.length > 0
+                    ? 'Tidak ada yang cocok.'
+                    : loading
+                      ? 'Memuat.'
+                      : source
+                        ? 'Belum ada donasi dari sumber ini.'
+                        : 'Belum ada donasi.'}
                 </div>
               ) : (
                 <ul className="divide-y divide-[#E4E2DC]">
@@ -713,7 +820,7 @@ export default function App() {
                         <div className="space-y-1.5 md:hidden">
                           <div className="flex items-baseline justify-between gap-3">
                             <span className="truncate text-sm font-semibold text-[#141413]">
-                              {isDonation ? entry.donorName : 'Security rule'}
+                              {isDonation ? entry.donorName : 'Catatan sistem'}
                             </span>
                             <span className="shrink-0 font-mono text-sm font-semibold tabular-nums text-[#141413]">
                               {isDonation ? formatAmount(entry.amount, entry.currency) : '—'}
@@ -721,7 +828,7 @@ export default function App() {
                           </div>
 
                           <p className="break-words text-xs leading-relaxed text-[#454440]">
-                            {isDonation ? entry.message || 'No message' : entry.detail || '—'}
+                            {isDonation ? entry.message || 'Tanpa pesan' : entry.detail || '—'}
                           </p>
 
                           <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-[#6E6D68]">
@@ -743,10 +850,10 @@ export default function App() {
 
                           <div className="min-w-0">
                             <p className="truncate text-sm font-medium text-[#141413]">
-                              {isDonation ? entry.donorName : 'Security rule'}
+                              {isDonation ? entry.donorName : 'Catatan sistem'}
                             </p>
                             <p className="mt-0.5 truncate text-xs text-[#6E6D68]">
-                              {isDonation ? entry.message || 'No message' : entry.detail || '—'}
+                              {isDonation ? entry.message || 'Tanpa pesan' : entry.detail || '—'}
                             </p>
                           </div>
 
@@ -775,7 +882,7 @@ export default function App() {
               {filteredLogs.length > 0 ? (
                 <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-[#E4E2DC] px-3.5 py-2.5 text-xs text-[#6E6D68] sm:px-4">
                   <label className="flex items-center gap-2">
-                    Rows per page
+                    Baris per halaman
                     <select
                       value={pageSize}
                       onChange={(e) => {
@@ -792,9 +899,9 @@ export default function App() {
                     </select>
                   </label>
 
-                  <nav aria-label="Event pages" className="flex items-center gap-2">
+                  <nav aria-label="Halaman donasi" className="flex items-center gap-2">
                     <span className="tabular-nums" aria-live="polite">
-                      {pageStart + 1}–{pageStart + pageLogs.length} of {filteredLogs.length}
+                      {pageStart + 1}–{pageStart + pageLogs.length} dari {filteredLogs.length}
                     </span>
                     <button
                       type="button"
@@ -802,7 +909,7 @@ export default function App() {
                       disabled={currentPage === 0}
                       className="min-h-9 cursor-pointer rounded-md border border-[#D4D2CC] bg-white px-2.5 font-medium text-[#141413] transition-colors hover:bg-[#EFECE6] disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      Previous
+                      Sebelumnya
                     </button>
                     <button
                       type="button"
@@ -810,12 +917,19 @@ export default function App() {
                       disabled={currentPage === pageCount - 1}
                       className="min-h-9 cursor-pointer rounded-md border border-[#D4D2CC] bg-white px-2.5 font-medium text-[#141413] transition-colors hover:bg-[#EFECE6] disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      Next
+                      Berikutnya
                     </button>
                   </nav>
                 </div>
               ) : null}
             </section>
+
+            {retentionDays ? (
+              <p className="text-xs text-[#6E6D68]">
+                Donasi yang lebih lama dari {retentionDays} hari dihapus otomatis, termasuk yang belum
+                tampil di game.
+              </p>
+            ) : null}
           </>
         )}
       </main>

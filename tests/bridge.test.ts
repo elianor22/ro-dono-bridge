@@ -25,6 +25,7 @@ import { type CreateAppOptions, createApp } from '../src/index.js';
 import { strictIntQueryParam } from '../src/middlewares/validate.js';
 import type { NormalizedDonation } from '../src/providers/base.js';
 import { buildRobloxMessage, PUSH_HOLD_MS } from '../src/services/robloxPublisher.js';
+import { createCleanup } from '../src/services/cleanup.js';
 import { MemoryProviderStore } from '../src/services/providerStore.js';
 import { DonationQueue } from '../src/services/queue.js';
 import { DbDonationQueue } from '../src/services/dbQueue.js';
@@ -85,6 +86,7 @@ function createTestEnv(overrides: Record<string, string> = {}): AppEnv {
     STORAGE_MODE: 'memory',
     ROBLOX_API_KEY: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
     SUPABASE_URL: supabaseUrl,
+    SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_test',
     ...overrides,
   });
 }
@@ -146,6 +148,241 @@ test('env validation fails closed on missing or placeholder secrets and bad Supa
   for (const badUrl of ['', 'not-a-url', 'http://project.supabase.co', 'ftp://127.0.0.1']) {
     assert.throws(() => createTestEnv({ SUPABASE_URL: badUrl }), /Invalid environment configuration/);
   }
+  // This key is sent to every browser, so a secret key must stop the app.
+  for (const badKey of ['', 'sb_secret_abc', 'sb_publishable_replace_me']) {
+    assert.throws(() => createTestEnv({ SUPABASE_PUBLISHABLE_KEY: badKey }), /Invalid environment/);
+  }
+});
+
+test('env validation adapts to hosts: one trusted proxy, and the transaction pooler on Vercel only', () => {
+  const pooler =
+    'postgresql://postgres.abcd1234:p%40ss@aws-0-ap-southeast-1.pooler.supabase.com:5432/postgres';
+  const selfHosted = 'postgresql://dono_user:StrongPass99!@db.example.com:5432/bridge';
+  const load = (host: Record<string, string>, url = pooler) =>
+    createTestEnv({ STORAGE_MODE: 'database', DATABASE_URL: url, ...host });
+
+  for (const variable of ['VERCEL', 'RENDER', 'RAILWAY_ENVIRONMENT_NAME']) {
+    assert.equal(load({ [variable]: '1' }).TRUST_PROXY, 1);
+  }
+  assert.equal(load({ VERCEL: '1', TRUST_PROXY: '2' }).TRUST_PROXY, 2);
+
+  assert.equal(load({ VERCEL: '1' }).DATABASE_URL, pooler.replace(':5432', ':6543'));
+  assert.equal(load({ RENDER: 'true' }).DATABASE_URL, pooler);
+  assert.equal(load({ VERCEL: '1' }, selfHosted).DATABASE_URL, selfHosted);
+});
+
+test('cleanup runs at most once an hour and never throws', async () => {
+  let runs = 0;
+  const idempotency = new IdempotencyStore();
+  idempotency.cleanupExpired = () => {
+    runs += 1;
+    throw new Error('database is down');
+  };
+  const cleanup = createCleanup(new DonationQueue({ leaseMs: 30_000 }), idempotency);
+  const start = Date.now();
+  await cleanup(start);
+  await cleanup(start + 59 * 60_000);
+  assert.equal(runs, 1);
+  await cleanup(start + 60 * 60_000);
+  assert.equal(runs, 2);
+});
+
+test('Roblox settings are managed by admins, replace the .env values, and never reveal secrets', async () => {
+  const env = createTestEnv();
+  await withServer(env, {}, async (baseUrl) => {
+    const admin = async (path: string, body?: object, token = adminToken) => {
+      const res = await fetch(`${baseUrl}/api/admin${path}`, {
+        method: body ? 'POST' : 'GET',
+        headers: { 'content-type': 'application/json', Authorization: `Bearer ${token}` },
+        body: body && JSON.stringify(body),
+      });
+      const text = await res.text();
+      return { status: res.status, text, json: JSON.parse(text) };
+    };
+    const pollStatus = async (key: string) =>
+      (await fetch(`${baseUrl}/api/roblox/poll`, { headers: { Authorization: `Bearer ${key}` } }))
+        .status;
+
+    const userToken = await signToken({ sub: USER_ID });
+    for (const path of ['/settings', '/settings/roblox-key']) {
+      assert.equal((await admin(path, {}, userToken)).status, 403);
+    }
+    assert.deepEqual((await admin('/settings')).json.settings, {
+      hasRobloxKey: true,
+      universeId: null,
+      hasOpenCloudKey: false,
+      testUsername: null,
+    });
+    assert.equal(await pollStatus(env.ROBLOX_API_KEY ?? ''), 200);
+
+    // Each new key replaces the one before, including the one from .env.
+    const { key } = (await admin('/settings/roblox-key', {})).json;
+    assert.match(key, /^[0-9a-f]{64}$/);
+    assert.equal(await pollStatus(key), 200);
+    assert.equal(await pollStatus(env.ROBLOX_API_KEY ?? ''), 401);
+    const second = (await admin('/settings/roblox-key', {})).json.key;
+    assert.equal(await pollStatus(key), 401);
+    assert.equal(await pollStatus(second), 200);
+
+    assert.equal((await admin('/roblox/test', { username: 'Budi_01', via: 'push' })).status, 409);
+    const openCloudKey = 'open+cloud/key=='.repeat(60);
+    await admin('/settings', { universeId: ' 123456 ', testUsername: 'Budi_01' });
+    const saved = await admin('/settings', { openCloudKey });
+    assert.deepEqual(saved.json.settings, {
+      hasRobloxKey: true,
+      universeId: '123456',
+      hasOpenCloudKey: true,
+      testUsername: 'Budi_01',
+    });
+    assert.ok(!saved.text.includes(openCloudKey) && !saved.text.includes(second));
+    assert.equal((await admin('/settings', { universeId: '' })).json.settings.universeId, null);
+
+    for (const bad of [{}, { universeId: '12a' }, { openCloudKey: 'short' }, { testUsername: 'a b' }, { other: 1 }]) {
+      assert.equal((await admin('/settings', bad)).status, 400, JSON.stringify(bad));
+    }
+  });
+});
+
+test('dashboard events can be limited to one platform, also when newer ones fill the list', async () => {
+  const { app, services } = await createApp(createTestEnv(), { lookupRole });
+  for (const provider of ['trakteer', ...Array<string>(5).fill('saweria')]) {
+    const transactionId = crypto.randomUUID();
+    const donation = { ...sampleDonation(), id: `${provider}:${transactionId}`, provider, transactionId };
+    await services.queue.enqueue(donation);
+  }
+  const server = await new Promise<Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  try {
+    const overview = async (query: string) => {
+      const { port } = server.address() as AddressInfo;
+      const res = await fetch(`http://127.0.0.1:${port}/api/admin/overview?${query}`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      const body = (await res.json()) as OverviewResponse;
+      return { status: res.status, providers: body.logs?.map((log) => log.provider) };
+    };
+    assert.deepEqual((await overview('limit=3')).providers, ['saweria', 'saweria', 'saweria']);
+    assert.deepEqual((await overview('limit=3&provider=trakteer')).providers, ['trakteer']);
+    assert.deepEqual((await overview('limit=3&provider=sociabuzz')).providers, []);
+    assert.equal((await overview('provider=other')).status, 400);
+  } finally {
+    server.close();
+  }
+});
+
+test('an admin can give a waiting donation to the right Roblox player, once and with a log entry', async () => {
+  const env = createTestEnv();
+  await withServer(env, {}, async (baseUrl) => {
+    const request = async (path: string, token: string, body?: object) => {
+      const res = await fetch(`${baseUrl}/api${path}`, {
+        method: body ? 'POST' : 'GET',
+        headers: { 'content-type': 'application/json', Authorization: `Bearer ${token}` },
+        body: body && JSON.stringify(body),
+      });
+      return { status: res.status, body: JSON.parse(await res.text()) };
+    };
+    const robloxKey = env.ROBLOX_API_KEY ?? '';
+    const raw = JSON.stringify({
+      created_at: recentIso(),
+      id: 'tx-name',
+      amount_raw: 5000,
+      donator_name: 'Andi Wijaya',
+      message: 'semangat',
+    });
+    await fetch(`${baseUrl}/api/webhook/saweria`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'saweria-callback-signature': signSaweria(raw, SAWERIA_SECRET),
+      },
+      body: raw,
+    });
+    await request('/admin/roblox/test', adminToken, { username: 'Budi_01', via: 'poll' });
+
+    // The test alert does not wait for a correction.
+    const waiting = (await request('/admin/donations/waiting', adminToken)).body.donations;
+    assert.deepEqual(waiting.map((d: NormalizedDonation) => d.donorName), ['Andi Wijaya']);
+
+    const { id } = waiting[0];
+    const fix = (username: string, token = adminToken) =>
+      request('/admin/donations/name', token, { id, username });
+    assert.equal((await fix('Andi_99', await signToken({ sub: USER_ID }))).status, 403);
+    assert.equal((await fix('Andi Wijaya')).status, 400);
+    assert.equal((await request('/roblox/poll?players=Andi_99', robloxKey)).body.count, 0);
+    assert.equal((await fix('Andi_99')).status, 200);
+
+    const { donations } = (await request('/roblox/poll?players=Andi_99', robloxKey)).body;
+    assert.deepEqual([donations[0].donorName, donations[0].amount], ['Andi_99', 5000]);
+    await request('/roblox/ack', robloxKey, { ids: [id] });
+    assert.equal((await fix('Someone_1')).status, 409);
+
+    const { logs } = (await request('/admin/overview', adminToken)).body as OverviewResponse;
+    const corrections = logs.filter((log) => log.status === 'name_corrected');
+    assert.equal(corrections.length, 1);
+    assert.equal(corrections[0]?.kind === 'security' && corrections[0].detail, 'Andi Wijaya → Andi_99');
+  });
+});
+
+test('an admin can add a donation by hand, which the game receives like any other', async () => {
+  const env = createTestEnv();
+  await withServer(env, {}, async (baseUrl) => {
+    const add = async (body: object, token = adminToken) => {
+      const res = await fetch(`${baseUrl}/api/admin/donations`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      });
+      return res.status;
+    };
+    const valid = { username: 'Budi_01', amount: 10_000, message: '<b>semangat</b>' };
+    assert.equal(await add(valid, await signToken({ sub: USER_ID })), 403);
+    for (const bad of [
+      { amount: 0 },
+      { amount: 10.5 },
+      { amount: '10.000' },
+      { amount: 1_000_000_001 },
+      { username: 'Budi Santoso' },
+      { message: 'x'.repeat(201) },
+      { provider: 'saweria' },
+    ]) {
+      assert.equal(await add({ ...valid, ...bad }), 400, JSON.stringify(bad).slice(0, 60));
+    }
+    assert.equal(await add(valid), 200);
+
+    const res = await fetch(`${baseUrl}/api/roblox/poll?players=budi_01`, {
+      headers: { Authorization: `Bearer ${env.ROBLOX_API_KEY}` },
+    });
+    const { donations } = (await res.json()) as PollResponse;
+    assert.equal(donations.length, 1);
+    assert.match(donations[0]?.id ?? '', /^manual:/);
+    assert.equal(donations[0]?.amount, 10_000);
+    assert.equal(donations[0]?.currency, 'IDR');
+    assert.equal(donations[0]?.message, 'semangat');
+  });
+});
+
+test('without any Roblox key, no game request is accepted', async () => {
+  await withServer(createTestEnv({ ROBLOX_API_KEY: '' }), {}, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/api/roblox/poll`, {
+      headers: { Authorization: `Bearer ${'a1b2c3d4'.repeat(8)}` },
+    });
+    assert.equal(res.status, 401);
+  });
+});
+
+test('the dashboard configuration is public and holds only the two public values', async () => {
+  await withServer(createTestEnv(), {}, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/api/config`);
+    assert.equal(res.status, 200);
+    // The browser must be allowed to reach Supabase Auth and Realtime.
+    const csp = res.headers.get('content-security-policy') ?? '';
+    assert.ok(csp.includes(`connect-src 'self' ${supabaseUrl} ${supabaseUrl.replace('http', 'ws')};`));
+    assert.deepEqual(await res.json(), {
+      supabaseUrl,
+      supabasePublishableKey: 'sb_publishable_test',
+    });
+  });
 });
 
 test('loadDbEnv enforces least privilege for migrations without requiring API/webhook secrets', () => {
@@ -814,6 +1051,26 @@ test('admin API fails closed with 503 when signing keys are unavailable and deni
   });
 });
 
+test('mistyped admin forms do not lock the admin out, failed logins do', async () => {
+  await withServer(createTestEnv(), {}, async (baseUrl) => {
+    const post = (token: string) =>
+      fetch(`${baseUrl}/api/admin/roblox/test`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'x', via: 'poll' }),
+      }).then((res) => res.status);
+
+    for (let i = 0; i < 12; i += 1) {
+      assert.equal(await post(adminToken), 400);
+    }
+    for (let i = 0; i < 10; i += 1) {
+      assert.equal(await post('a.b.c'), 401);
+    }
+    assert.equal(await post('a.b.c'), 429);
+    assert.equal(await post(adminToken), 429);
+  });
+});
+
 function sampleDonation(overrides: Partial<NormalizedDonation> = {}): NormalizedDonation {
   return {
     id: 'saweria:tx-1',
@@ -907,7 +1164,7 @@ test('donations are pushed to Roblox once, and polling delivers only what the pu
       robloxStatus = 403;
       const rejected = await sendTest('Budi_01');
       assert.equal(rejected.status, 503);
-      assert.match(rejected.text, /HTTP 403: check ROBLOX_UNIVERSE_ID/);
+      assert.match(rejected.text, /HTTP 403: cek Universe ID/);
       assert.deepEqual(await poll(), []);
       const pushes = received.length;
       assert.equal((await sendTest('Budi_01', undefined, 'other')).status, 400);

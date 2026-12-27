@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import type { ConnectionOptions } from 'node:tls';
 import knex, { type Knex } from 'knex';
 import { type AppEnv, type DbEnv, isSupabaseDatabase } from '../config/env.js';
+import { findProjectFile } from '../utils/projectFile.js';
 import { StableNameMigrationSource } from './migrationSource.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -14,7 +15,7 @@ const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
 export const MIGRATIONS_DIR = path.resolve(__dirname, 'migrations');
 export const SEEDS_DIR = path.resolve(__dirname, 'seeds');
 /** Supabase signs its database certificates with its own CA, which Node does not know. */
-const SUPABASE_CA_PATH = path.resolve(__dirname, '..', '..', 'certs', 'supabase-ca.crt');
+const SUPABASE_CA_FILE = 'certs/supabase-ca.crt';
 
 function buildSslConfig(
   env: AppEnv | DbEnv,
@@ -46,7 +47,11 @@ function buildSslConfig(
   } else if (env.DB_SSL_CA) {
     sslConfig.ca = fs.readFileSync(path.resolve(env.DB_SSL_CA), 'utf8');
   } else if (isSupabaseDatabase(env.DATABASE_URL)) {
-    sslConfig.ca = fs.readFileSync(SUPABASE_CA_PATH, 'utf8');
+    const caPath = findProjectFile(SUPABASE_CA_FILE);
+    if (!caPath) {
+      throw new Error(`Missing ${SUPABASE_CA_FILE}, needed for a secure database connection`);
+    }
+    sslConfig.ca = fs.readFileSync(caPath, 'utf8');
   }
 
   return sslConfig;

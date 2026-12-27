@@ -1,13 +1,15 @@
 import { createClient } from '@supabase/supabase-js';
 
-export const supabase = createClient(
-  import.meta.env.SUPABASE_URL,
-  import.meta.env.SUPABASE_PUBLISHABLE_KEY,
-  {
-    auth: {
-      // Session ends when the tab closes, as the admin key did.
-      storage: window.sessionStorage,
-      detectSessionInUrl: false,
-    },
-  }
-);
+const res = await fetch('/api/config');
+if (!res.ok) {
+  throw new Error(`Could not load the configuration (HTTP ${res.status})`);
+}
+const { supabaseUrl, supabasePublishableKey } = await res.json();
+
+export const supabase = createClient(supabaseUrl, supabasePublishableKey, {
+  auth: {
+    // Session ends when the tab closes, as the admin key did.
+    storage: window.sessionStorage,
+    detectSessionInUrl: false,
+  },
+});

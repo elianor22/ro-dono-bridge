@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { Request, RequestHandler } from 'express';
 import { z } from 'zod';
+import { hashKey } from '../services/settings.js';
 import { AppError } from '../utils/errors.js';
 
 const tokenSchema = z
@@ -8,24 +9,6 @@ const tokenSchema = z
   .min(32)
   .max(512)
   .regex(/^[\x21-\x7E]+$/);
-
-function sha256Buffer(value: string): Buffer {
-  return crypto.createHash('sha256').update(value, 'utf8').digest();
-}
-
-/**
- * Compares two secrets in constant time using SHA-256 digests so differing
- * token lengths cannot throw or leak length via timing side-channels.
- */
-function timingSafeEqualSecret(provided: string, expected: string): boolean {
-  if (typeof provided !== 'string' || typeof expected !== 'string') {
-    return false;
-  }
-  if (provided.length === 0 || expected.length === 0) {
-    return false;
-  }
-  return crypto.timingSafeEqual(sha256Buffer(provided), sha256Buffer(expected));
-}
 
 function extractAndValidateToken(req: Request): string | null {
   const authHeader = req.get('authorization');
@@ -65,22 +48,25 @@ function extractAndValidateToken(req: Request): string | null {
 }
 
 /**
- * Builds an isolated fail-closed authentication middleware for a specific secret.
- * Validates token format and length bounds before cryptographic comparison.
+ * Builds a fail-closed authentication middleware for the key whose SHA-256 (hex) `getKeyHash`
+ * returns. Nobody gets in while there is no key. Comparing digests takes constant time and does not
+ * reveal the length of the key.
  */
-export function createAuthMiddleware(expectedSecret: string): RequestHandler {
-  if (typeof expectedSecret !== 'string' || expectedSecret.length < 32) {
-    throw new Error('Auth middleware requires a secret of at least 32 characters');
-  }
-
-  return function requireAuth(req, res, next) {
-    const token = extractAndValidateToken(req);
-
-    if (!token || !timingSafeEqualSecret(token, expectedSecret)) {
-      res.setHeader('WWW-Authenticate', 'Bearer');
-      return next(new AppError(401, 'Unauthorized'));
+export function createAuthMiddleware(getKeyHash: () => Promise<string | null>): RequestHandler {
+  return async function requireAuth(req, res, next) {
+    try {
+      const token = extractAndValidateToken(req);
+      const expected = token && (await getKeyHash());
+      if (
+        !expected ||
+        !crypto.timingSafeEqual(Buffer.from(hashKey(token), 'hex'), Buffer.from(expected, 'hex'))
+      ) {
+        res.setHeader('WWW-Authenticate', 'Bearer');
+        return next(new AppError(401, 'Unauthorized'));
+      }
+      return next();
+    } catch (err) {
+      return next(err);
     }
-
-    return next();
   };
 }

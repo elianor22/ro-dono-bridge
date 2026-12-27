@@ -31,8 +31,8 @@ export function applySecurityMiddlewares(app: Express, env: AppEnv): void {
           scriptSrc: ["'self'"],
           styleSrc: ["'self'"],
           imgSrc: ["'self'", 'data:'],
-          // The dashboard signs in directly against Supabase Auth.
-          connectSrc: ["'self'", env.SUPABASE_URL],
+          // The dashboard talks directly to Supabase Auth, and to Realtime over a WebSocket.
+          connectSrc: ["'self'", env.SUPABASE_URL, env.SUPABASE_URL.replace(/^http/, 'ws')],
           fontSrc: ["'self'"],
           // The donation form on /donate; paying can move that frame on to a bank or e-wallet site.
           frameSrc: ['https:'],

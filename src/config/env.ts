@@ -91,6 +91,26 @@ export function isSupabaseDatabase(rawUrl: string): boolean {
   return URL.canParse(rawUrl) && /\.supabase\.(co|com)$/i.test(new URL(rawUrl).hostname);
 }
 
+/**
+ * Vercel runs many short-lived instances. Supabase's transaction pooler (port 6543 on the same host)
+ * is made for that, while they would use up the few connections of its session pooler.
+ */
+function useTransactionPooler(rawUrl: string): string {
+  if (!URL.canParse(rawUrl)) {
+    return rawUrl;
+  }
+  const url = new URL(rawUrl);
+  if (url.hostname.endsWith('.pooler.supabase.com')) {
+    url.port = '6543';
+  }
+  return url.href;
+}
+
+/** Hosts known to put exactly one trusted proxy in front of the app. */
+function isBehindHostProxy(rawEnv: RawEnv): boolean {
+  return Boolean(rawEnv.VERCEL || rawEnv.RENDER || rawEnv.RAILWAY_ENVIRONMENT_NAME);
+}
+
 function inferDbClientFromUrl(rawUrl: string): DbDialect | null {
   const parsed = new URL(rawUrl);
   if (parsed.protocol === 'postgres:' || parsed.protocol === 'postgresql:') {
@@ -191,10 +211,17 @@ const envSchema = z
     TRUST_PROXY: z.coerce.number().int().min(0).max(10).default(0),
     CORS_ORIGINS: corsOriginsSchema,
 
-    ROBLOX_API_KEY: secretSchema('ROBLOX_API_KEY', 32),
     SUPABASE_URL: supabaseUrlSchema,
+    // Sent to every visitor's browser, so a secret key here would be a leak.
+    SUPABASE_PUBLISHABLE_KEY: z
+      .string({ error: 'SUPABASE_PUBLISHABLE_KEY is required' })
+      .trim()
+      .regex(/^(sb_publishable_|eyJ)\S+$/, 'must be the publishable key (sb_publishable_...)')
+      .refine((key) => !key.endsWith('replace_me'), 'must not be a placeholder'),
 
-    // Optional push delivery; without both, Roblox servers only poll.
+    // Defaults for the Roblox settings, which are normally set in the dashboard. Push delivery needs
+    // the last two; without them, Roblox servers only poll.
+    ROBLOX_API_KEY: optionalEnv(secretSchema('ROBLOX_API_KEY', 32)),
     ROBLOX_UNIVERSE_ID: optionalEnv(z.string().regex(/^\d{1,20}$/, 'must be a numeric universe ID')),
     ROBLOX_OPEN_CLOUD_KEY: optionalEnv(secretSchema('ROBLOX_OPEN_CLOUD_KEY', 32)),
     ROBLOX_MESSAGING_TOPIC: z.string().regex(/^[\w-]{1,80}$/).default('Donation'),
@@ -269,7 +296,10 @@ export function loadEnv(
   rawEnv: RawEnv = process.env,
   { exitOnError = false }: LoadEnvOptions = {}
 ) {
-  const result = envSchema.safeParse(rawEnv);
+  const result = envSchema.safeParse({
+    ...rawEnv,
+    TRUST_PROXY: rawEnv.TRUST_PROXY || (isBehindHostProxy(rawEnv) ? '1' : undefined),
+  });
 
   if (!result.success) {
     formatAndHandleError(result.error, exitOnError);
@@ -286,6 +316,7 @@ export function loadEnv(
 
   return Object.freeze({
     ...data,
+    DATABASE_URL: rawEnv.VERCEL ? useTransactionPooler(data.DATABASE_URL) : data.DATABASE_URL,
     STORAGE_MODE: resolvedMode,
     DB_AUTO_MIGRATE: data.DB_AUTO_MIGRATE ?? !isSupabaseDatabase(data.DATABASE_URL),
     DB_RESOLVED_CLIENT: resolvedDbClient,
